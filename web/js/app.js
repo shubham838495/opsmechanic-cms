@@ -1,0 +1,841 @@
+/* Ops Mechanic CMS — app UI. Plain JS, no build step. */
+(function () {
+  'use strict';
+
+  var APP_VERSION = '1.0.0';
+  var $app = document.getElementById('app');
+  var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null };
+
+  // ───────────── helpers ─────────────
+
+  function esc(v) {
+    return String(v === undefined || v === null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function inr(n) { return '₹' + (Number(n) || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 }); }
+  function today() {
+    var d = new Date(Date.now() + 330 * 60000); // Asia/Kolkata
+    return d.toISOString().slice(0, 10);
+  }
+  function nowIso() { return new Date().toISOString(); }
+  function ago(iso) {
+    if (!iso) return 'never';
+    var s = Math.round((Date.now() - Date.parse(iso)) / 1000);
+    if (s < 60) return 'just now';
+    if (s < 3600) return Math.round(s / 60) + ' min ago';
+    if (s < 86400) return Math.round(s / 3600) + ' h ago';
+    return Math.round(s / 86400) + ' d ago';
+  }
+  var toastTimer;
+  function toast(msg, bad) {
+    var t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'toast' + (bad ? ' bad' : '');
+    t.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { t.hidden = true; }, bad ? 6000 : 3000);
+  }
+  function role() { return state.boot ? state.boot.user.role : ''; }
+  function isAdmin() { return role() === 'ADMIN'; }
+  function isManager() { return role() === 'ADMIN' || role() === 'MANAGER'; }
+  function outlet() {
+    var list = state.boot ? state.boot.outlets : [];
+    return list.filter(function (o) { return o.id === state.outletId; })[0] || null;
+  }
+  function activeOutlets() { return (state.boot ? state.boot.outlets : []).filter(function (o) { return o.active; }); }
+  function listFor(type) {
+    var oid = state.outletId;
+    return ((state.boot && state.boot.lists[type]) || [])
+      .filter(function (l) { return l.active && (!l.outletId || l.outletId === oid); })
+      .map(function (l) { return l.value; })
+      .filter(function (v, i, a) { return a.indexOf(v) === i; })
+      .sort(function (a, b) { return a.localeCompare(b); });
+  }
+  function header(title, opts) {
+    opts = opts || {};
+    var o = outlet();
+    var picker = '';
+    if (opts.outletPicker && activeOutlets().length > 1) {
+      picker = '<select id="outletPick" aria-label="Outlet">' + activeOutlets().map(function (x) {
+        return '<option value="' + esc(x.id) + '"' + (x.id === state.outletId ? ' selected' : '') + '>' + esc(x.name) + '</option>';
+      }).join('') + '</select>';
+    }
+    return '<header class="top">' + (opts.back ? '<a class="back" href="' + opts.back + '" aria-label="Back">‹</a>' : '') +
+      '<h1>' + esc(title) + (opts.sub !== false && o ? '<small>' + esc(o.name) + '</small>' : '') + '</h1>' + picker + '</header>';
+  }
+  function bindOutletPicker() {
+    var sel = document.getElementById('outletPick');
+    if (sel) sel.onchange = function () { setOutlet(sel.value); render(); };
+  }
+  function setOutlet(id) {
+    state.outletId = id;
+    OM.db.put('kv', id, 'outletId');
+  }
+  function busy(btn, on, label) {
+    btn.disabled = on;
+    if (on) { btn.dataset.label = btn.textContent; btn.textContent = label || 'Please wait…'; }
+    else if (btn.dataset.label) btn.textContent = btn.dataset.label;
+  }
+  function apiError(err) {
+    if (err instanceof OM.api.ApiError && err.code === 'AUTH') { logout(true); return; }
+    toast(err.message || String(err), true);
+  }
+
+  // ───────────── photo capture + compression ─────────────
+
+  /** Shrinks a camera photo to ≤1600px JPEG (~150–400 KB) so it uploads fast on slow internet. */
+  function compress(file) {
+    var MAX = 1600;
+    return new Promise(function (resolve, reject) {
+      var url = URL.createObjectURL(file);
+      var img = new Image();
+      img.onload = function () {
+        var scale = Math.min(1, MAX / Math.max(img.naturalWidth, img.naturalHeight));
+        var w = Math.round(img.naturalWidth * scale), h = Math.round(img.naturalHeight * scale);
+        var c = document.createElement('canvas');
+        c.width = w; c.height = h;
+        c.getContext('2d').drawImage(img, 0, 0, w, h);
+        URL.revokeObjectURL(url);
+        c.toBlob(function (b) {
+          if (!b) return reject(new Error('Could not process the photo. Try again.'));
+          resolve({ blob: b, mime: 'image/jpeg', w: w, h: h });
+        }, 'image/jpeg', 0.72);
+      };
+      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('This file is not a photo the phone can read.')); };
+      img.src = url;
+    });
+  }
+
+  function photoField(key, label, required) {
+    return '<label>' + esc(label) + (required ? ' <span class="req">*</span>' : '') + '</label>' +
+      '<div class="photo" id="ph-' + key + '"><div class="prev"></div><div class="pick">' +
+      '<button type="button" class="btn sm accent" data-cam="' + key + '">📷 Camera</button>' +
+      '<button type="button" class="btn sm light" data-gal="' + key + '">🖼 Gallery</button></div>' +
+      '<input type="file" accept="image/*" capture="environment" data-file-cam="' + key + '">' +
+      '<input type="file" accept="image/*" data-file-gal="' + key + '"></div>';
+  }
+
+  function bindPhotos(photos) {
+    $app.querySelectorAll('[data-cam]').forEach(function (b) {
+      b.onclick = function () { $app.querySelector('[data-file-cam="' + b.dataset.cam + '"]').click(); };
+    });
+    $app.querySelectorAll('[data-gal]').forEach(function (b) {
+      b.onclick = function () { $app.querySelector('[data-file-gal="' + b.dataset.gal + '"]').click(); };
+    });
+    $app.querySelectorAll('input[type=file]').forEach(function (inp) {
+      inp.onchange = function () {
+        var key = inp.dataset.fileCam || inp.dataset.fileGal;
+        var f = inp.files && inp.files[0];
+        if (!f) return;
+        var box = document.querySelector('#ph-' + key + ' .prev');
+        box.innerHTML = '<div class="meta">Processing…</div>';
+        compress(f).then(function (p) {
+          photos[key] = p;
+          var u = URL.createObjectURL(p.blob);
+          box.innerHTML = '<img src="' + u + '" alt=""><div class="meta">' + Math.round(p.blob.size / 1024) + ' KB · ready</div>';
+        }, function (e) { box.innerHTML = '<div class="err">' + esc(e.message) + '</div>'; });
+        inp.value = '';
+      };
+    });
+  }
+
+  // ───────────── sync glue ─────────────
+
+  function refreshCounts() {
+    return OM.db.all('outbox').then(function (items) {
+      state.pending = items.filter(function (i) { return i.status === 'pending' || i.status === 'uploading'; }).length;
+      state.failed = items.filter(function (i) { return i.status === 'error'; }).length;
+      var badge = document.getElementById('badge');
+      var n = state.pending + state.failed;
+      badge.hidden = n === 0;
+      badge.textContent = n;
+      return OM.db.get('kv', 'lastSync');
+    }).then(function (ls) { state.lastSync = ls || null; });
+  }
+
+  function kickSync(force) {
+    // Ask the service worker to do it in the background (survives closing the app on Android)…
+    navigator.serviceWorker && navigator.serviceWorker.ready.then(function (reg) {
+      if (reg.sync) reg.sync.register('om-outbox').catch(function () {});
+    });
+    // …and also do it right here while the app is open.
+    return OM.sync.run(!!force).then(function (s) {
+      if (s.authError) { toast('Session expired — log in again to finish uploading.', true); logout(true); return s; }
+      if (s.sent) toast(s.sent + ' uploaded ✓');
+      if (s.failed) toast(s.failed + ' could not be saved — open Uploads to fix', true);
+      return s;
+    }).catch(function (e) { toast('Upload error: ' + e.message, true); })
+      .then(function (s) { return refreshCounts().then(function () { rerenderIfLive(); return s; }); });
+  }
+
+  function rerenderIfLive() {
+    var r = location.hash.replace('#/', '').split('/')[0] || 'home';
+    if (r === 'home' || r === 'uploads') render();
+  }
+
+  // ───────────── auth ─────────────
+
+  function logout(expired) {
+    return refreshCounts().then(function () {
+      if (!expired && state.pending + state.failed > 0 &&
+          !confirm((state.pending + state.failed) + ' entries are not uploaded yet. They stay on this phone and upload after the next login. Log out?')) return;
+      return OM.db.del('kv', 'token').then(function () {
+        if (expired) return;
+        return OM.db.del('kv', 'boot');
+      }).then(function () {
+        state.boot = expired ? state.boot : null;
+        location.hash = '#/login';
+        render();
+      });
+    });
+  }
+
+  function viewLogin() {
+    document.getElementById('tabs').hidden = true;
+    var name = (self.OM_CONFIG && self.OM_CONFIG.appName) || 'Ops Mechanic CMS';
+    $app.innerHTML = '<div class="login"><img class="logo" src="icons/icon-192.png" alt="">' +
+      '<h1>' + esc(name) + '</h1><p class="muted center">Vouchers · Due bills · Daily cash</p>' +
+      '<div id="loginMsg"></div>' +
+      '<form class="card" id="loginForm" autocomplete="on">' +
+      '<label for="u">Username</label><input id="u" name="username" autocapitalize="none" autocomplete="username" required>' +
+      '<label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>' +
+      '<button class="btn accent" type="submit">Log in</button></form>' +
+      '<p class="muted center">First login needs internet. After that the app works offline.</p></div>';
+    OM.db.get('kv', 'apiUrl').then(function (saved) {
+      if (!saved && !(self.OM_CONFIG && self.OM_CONFIG.apiUrl)) {
+        document.getElementById('loginMsg').innerHTML = '<div class="banner bad">This app is not connected to a server. Open the link your admin shared with you.</div>';
+      }
+    });
+    if (state.boot) {
+      document.getElementById('u').value = state.boot.user.username;
+      document.getElementById('loginMsg').innerHTML = '<div class="banner">Your session ended. Log in again — saved entries are safe and will upload.</div>';
+    }
+    document.getElementById('loginForm').onsubmit = function (ev) {
+      ev.preventDefault();
+      var btn = ev.target.querySelector('button');
+      busy(btn, true, 'Logging in…');
+      OM.api.call('login', { username: document.getElementById('u').value.trim(), password: document.getElementById('p').value })
+        .then(function (res) {
+          return OM.db.put('kv', res.token, 'token').then(function () { return saveBoot(res.bootstrap); });
+        })
+        .then(function () { location.hash = '#/home'; render(); kickSync(true); })
+        .catch(function (e) {
+          busy(btn, false);
+          var msg = e instanceof OM.api.NetworkError ? 'Cannot reach the server: ' + e.message : e.message;
+          document.getElementById('loginMsg').innerHTML = '<div class="banner bad">' + esc(msg) + '</div>';
+        });
+    };
+  }
+
+  function saveBoot(boot) {
+    state.boot = boot;
+    var ids = boot.outlets.filter(function (o) { return o.active; }).map(function (o) { return o.id; });
+    if (ids.indexOf(state.outletId) === -1) setOutlet(ids[0] || '');
+    return OM.db.put('kv', boot, 'boot');
+  }
+
+  function refreshBoot() {
+    return OM.api.call('bootstrap', {}).then(saveBoot).catch(function (e) {
+      if (e instanceof OM.api.ApiError && e.code === 'AUTH') logout(true);
+    });
+  }
+
+  // ───────────── home ─────────────
+
+  function viewHome() {
+    var o = outlet();
+    if (!o) {
+      $app.innerHTML = header('Home', { sub: false }) + '<div class="card empty">' +
+        (isAdmin() ? 'No outlets yet. <a href="#/admin/outlets">Create your first outlet</a>.' : 'No outlet is assigned to you. Ask your admin.') + '</div>';
+      return;
+    }
+    OM.db.all('outbox').then(function (items) {
+      var mine = items.filter(function (i) { return i.payload.outletId === o.id && i.payload.date === today(); });
+      var vToday = mine.filter(function (i) { return i.type === 'voucher'; });
+      var total = vToday.reduce(function (s, i) { return s + Number(i.payload.amount || 0); }, 0);
+      var sync = state.lastSync;
+      var syncLine = state.failed ? '<span class="pill bad">' + state.failed + ' need attention</span>'
+        : state.pending ? '<span class="pill warn">' + state.pending + ' waiting</span>'
+        : '<span class="pill ok">All uploaded</span>';
+
+      $app.innerHTML = header('Hi, ' + state.boot.user.name, { outletPicker: true }) +
+        '<div class="grid2">' +
+        '<a class="big" href="#/new/voucher"><span class="ic">🧾</span><b>Petty voucher</b><span>Expense paid from imprest</span></a>' +
+        '<a class="big" href="#/new/dueBill"><span class="ic">📌</span><b>Due bill</b><span>Bill to pay later</span></a>' +
+        '<a class="big" href="#/new/dailyCash"><span class="ic">💰</span><b>Daily cash</b><span>Banking & deposit</span></a>' +
+        '<a class="big" href="#/history"><span class="ic">📊</span><b>History</b><span>Entries & due list</span></a>' +
+        '</div>' +
+        '<div class="card" style="margin-top:12px"><h2>Uploads</h2>' +
+        '<div class="stat"><span>Status</span>' + syncLine + '</div>' +
+        '<div class="stat"><span>Last upload check</span><span class="muted">' + esc(sync ? ago(sync.at) : 'never') + '</span></div>' +
+        ((state.pending || state.failed) ? '<button class="btn light" id="syncNow">⇪ Upload now</button>' : '') +
+        '</div>' +
+        '<div class="card"><h2>Today on this phone</h2>' +
+        '<div class="stat"><span>Vouchers</span><b>' + vToday.length + '</b></div>' +
+        '<div class="stat"><span>Voucher total</span><b>' + inr(total) + '</b></div></div>';
+      bindOutletPicker();
+      var b = document.getElementById('syncNow');
+      if (b) b.onclick = function () { busy(b, true, 'Uploading…'); kickSync(true); };
+    });
+  }
+
+  // ───────────── entry forms ─────────────
+
+  var FORMS = {
+    voucher: { title: 'Petty voucher', photos: [['voucher', 'Voucher photo', true], ['bill', 'Bill photo (if any)', false]] },
+    dueBill: { title: 'Due bill', photos: [['bill', 'Bill photo', false]] },
+    dailyCash: { title: 'Daily cash', photos: [] }
+  };
+
+  function vendorField() {
+    var vendors = listFor('VENDOR');
+    return '<label for="vendor">Vendor <span class="req">*</span></label>' +
+      '<select id="vendor" required><option value="">Select vendor…</option>' +
+      vendors.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') +
+      '<option value="__new">+ Other / new vendor</option></select>' +
+      '<input id="vendorNew" placeholder="Type vendor name" hidden>';
+  }
+
+  function viewForm(type) {
+    var o = outlet();
+    if (!o) { location.hash = '#/home'; return; }
+    var cfg = FORMS[type];
+    var body = '<label for="date">Date <span class="req">*</span></label><input id="date" type="date" required max="' + today() + '" value="' + today() + '">';
+    if (type === 'voucher') {
+      body += vendorField() +
+        '<label for="category">Category <span class="req">*</span></label><select id="category" required><option value="">Select category…</option>' +
+        listFor('CATEGORY').map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') + '</select>' +
+        '<label for="amount">Amount (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
+        '<label for="description">Bill description</label><input id="description" placeholder="e.g. 20 L milk">' +
+        '<div class="row"><div><label for="billRef">Bill ref no.</label><input id="billRef"></div>' +
+        '<div><label for="paymentMode">Paid by</label><select id="paymentMode">' +
+        listFor('PAYMENT_MODE').map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') + '</select></div></div>';
+    } else if (type === 'dueBill') {
+      body += vendorField() +
+        '<label for="amount">Amount (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
+        '<label for="billNo">Bill no.</label><input id="billNo">' +
+        '<label for="note">Note</label><textarea id="note"></textarea>';
+    } else {
+      body += '<label for="cashAdded">Daily cash added for banking (₹)</label><input id="cashAdded" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
+        '<label for="cashCollected">Cash collected (₹)</label><input id="cashCollected" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
+        '<label for="deposit">Deposit (₹)</label><input id="deposit" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
+        '<label for="remarks">Remarks</label><textarea id="remarks"></textarea>';
+    }
+    cfg.photos.forEach(function (p) { body += photoField(p[0], p[1], p[2]); });
+
+    $app.innerHTML = header(cfg.title, { back: '#/home' }) +
+      '<form class="card" id="entry" novalidate>' + body +
+      '<div id="formErr" class="err"></div>' +
+      '<button class="btn accent" type="submit">Save</button>' +
+      '<p class="muted center">Saves on this phone instantly. Uploads by itself when internet is available.</p></form>';
+
+    var photos = {};
+    bindPhotos(photos);
+    var vSel = document.getElementById('vendor');
+    if (vSel) vSel.onchange = function () {
+      var n = document.getElementById('vendorNew');
+      n.hidden = vSel.value !== '__new';
+      if (!n.hidden) n.focus();
+    };
+
+    document.getElementById('entry').onsubmit = function (ev) {
+      ev.preventDefault();
+      var errBox = document.getElementById('formErr');
+      errBox.textContent = '';
+      function val(id) { var el = document.getElementById(id); return el ? el.value.trim() : ''; }
+      var payload = { clientId: OM.uuid(), outletId: o.id, date: val('date'), createdAt: nowIso() };
+      var errors = [];
+      if (!payload.date) errors.push('Pick a date.');
+      if (payload.date > today()) errors.push('Date cannot be in the future.');
+
+      var newVendor = '';
+      if (type !== 'dailyCash') {
+        payload.vendor = vSel.value === '__new' ? val('vendorNew') : vSel.value;
+        if (vSel.value === '__new') newVendor = payload.vendor;
+        if (!payload.vendor) errors.push('Pick or type a vendor.');
+        payload.amount = val('amount');
+        if (!(Number(payload.amount) > 0)) errors.push('Enter an amount more than 0.');
+      }
+      if (type === 'voucher') {
+        payload.category = val('category');
+        payload.description = val('description');
+        payload.billRef = val('billRef');
+        payload.paymentMode = val('paymentMode');
+        if (!payload.category) errors.push('Pick a category.');
+        if (!photos.voucher) errors.push('Add the voucher photo.');
+      } else if (type === 'dueBill') {
+        payload.billNo = val('billNo');
+        payload.note = val('note');
+      } else {
+        payload.cashAdded = val('cashAdded') || '0';
+        payload.cashCollected = val('cashCollected') || '0';
+        payload.deposit = val('deposit') || '0';
+        payload.remarks = val('remarks');
+        ['cashAdded', 'cashCollected', 'deposit'].forEach(function (k) { if (Number(payload[k]) < 0) errors.push('Amounts cannot be negative.'); });
+      }
+      if (errors.length) { errBox.innerHTML = errors.map(esc).join('<br>'); return; }
+
+      var btn = ev.target.querySelector('button[type=submit]');
+      busy(btn, true, 'Saving…');
+      var stored = {};
+      Object.keys(photos).forEach(function (k) { stored[k] = { blob: photos[k].blob, mime: photos[k].mime }; });
+      OM.sync.enqueue(type, payload, stored).then(function () {
+        toast('Saved on phone ✓ Uploading…');
+        if (newVendor && isManager()) {
+          OM.api.call('addListValue', { type: 'VENDOR', value: newVendor, outletId: '' }).then(function (lists) {
+            state.boot.lists = lists; OM.db.put('kv', state.boot, 'boot');
+          }).catch(function () { /* vendor is saved on the entry itself; list update can wait */ });
+        }
+        location.hash = '#/home';
+        return refreshCounts().then(function () { render(); kickSync(false); });
+      }).catch(function (e) {
+        busy(btn, false);
+        errBox.textContent = 'Could not save on this phone: ' + e.message + '. Free some storage and try again.';
+      });
+    };
+  }
+
+  // ───────────── uploads (outbox) ─────────────
+
+  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash' };
+
+  function viewUploads() {
+    OM.db.all('outbox').then(function (items) {
+      items.sort(function (a, b) { return String(b.createdAt).localeCompare(String(a.createdAt)); });
+      var open = items.filter(function (i) { return i.status !== 'done'; });
+      var done = items.filter(function (i) { return i.status === 'done'; }).slice(0, 30);
+      function row(i) {
+        var p = i.payload;
+        var pill = i.status === 'done' ? '<span class="pill ok">Uploaded</span>'
+          : i.status === 'error' ? '<span class="pill bad">Needs fix</span>'
+          : i.status === 'uploading' ? '<span class="pill blue">Uploading</span>'
+          : '<span class="pill warn">Waiting</span>';
+        var amt = p.amount ? inr(p.amount) : p.deposit !== undefined ? 'Dep ' + inr(p.deposit) : '';
+        return '<div class="item"><div class="main"><b>' + esc(TYPE_LABEL[i.type]) + (p.vendor ? ' · ' + esc(p.vendor) : '') + '</b>' +
+          '<div class="sub">' + esc(p.date) + ' · ' + pill + (i.serverId ? ' · ' + esc(i.serverId) : '') +
+          (i.attempts && i.status !== 'done' ? ' · tried ' + i.attempts + '×' : '') + '</div>' +
+          (i.lastError && i.status !== 'done' ? '<div class="err">' + esc(i.lastError) + '</div>' : '') +
+          (i.status === 'error' ? '<div style="margin-top:6px;display:flex;gap:6px"><button class="btn sm light" data-retry="' + esc(i.clientId) + '">Retry</button>' +
+            '<button class="btn sm danger" data-del="' + esc(i.clientId) + '">Delete</button></div>' : '') +
+          '</div><div class="amt">' + esc(amt) + '</div></div>';
+      }
+      $app.innerHTML = header('Uploads', { sub: false }) +
+        (!navigator.onLine ? '<div class="banner">You are offline. Entries are safe on this phone and will upload automatically.</div>' : '') +
+        '<div class="card"><h2>Not uploaded yet (' + open.length + ')</h2>' +
+        (open.length ? '<div class="list">' + open.map(row).join('') + '</div><button class="btn light" id="syncAll">⇪ Upload now</button>'
+          : '<div class="empty">Nothing waiting ✓</div>') + '</div>' +
+        '<div class="card"><h2>Recently uploaded</h2>' + (done.length ? '<div class="list">' + done.map(row).join('') + '</div>' : '<div class="empty">None yet</div>') + '</div>';
+      var s = document.getElementById('syncAll');
+      if (s) s.onclick = function () { busy(s, true, 'Uploading…'); kickSync(true); };
+      $app.querySelectorAll('[data-retry]').forEach(function (b) {
+        b.onclick = function () {
+          OM.db.get('outbox', b.dataset.retry).then(function (it) {
+            it.status = 'pending'; it.nextAttemptAt = 0;
+            return OM.db.put('outbox', it);
+          }).then(function () { kickSync(true); });
+        };
+      });
+      $app.querySelectorAll('[data-del]').forEach(function (b) {
+        b.onclick = function () {
+          if (!confirm('Delete this entry from the phone? It was NOT saved on the server.')) return;
+          OM.db.del('outbox', b.dataset.del).then(refreshCounts).then(render);
+        };
+      });
+    });
+  }
+
+  // ───────────── history ─────────────
+
+  var histTab = 'vouchers';
+
+  function viewHistory() {
+    var o = outlet();
+    if (!o) { location.hash = '#/home'; return; }
+    var key = 'history_' + o.id;
+    $app.innerHTML = header('History', { outletPicker: true }) + '<div id="hist"><div class="empty">Loading…</div></div>';
+    bindOutletPicker();
+    OM.db.get('cache', key).then(function (cached) {
+      if (cached) drawHistory(cached, true);
+      return OM.api.call('history', { outletId: o.id, days: 45 }).then(function (data) {
+        data.fetchedAt = nowIso();
+        return OM.db.put('cache', data, key).then(function () { if (outlet() && outlet().id === o.id) drawHistory(data, false); });
+      }).catch(function (e) {
+        if (e instanceof OM.api.ApiError && e.code === 'AUTH') return logout(true);
+        if (!cached) document.getElementById('hist').innerHTML = '<div class="card empty">' + esc(e.message) + '<br>History needs internet the first time.</div>';
+        else toast('Showing saved copy — ' + e.message, true);
+      });
+    });
+  }
+
+  function drawHistory(data, stale) {
+    var el = document.getElementById('hist');
+    if (!el) return;
+    var seg = '<div class="seg">' + [['vouchers', 'Vouchers'], ['due', 'Due bills'], ['daily', 'Daily cash'], ['summary', 'Summary']].map(function (t) {
+      return '<button data-t="' + t[0] + '" class="' + (histTab === t[0] ? 'on' : '') + '">' + t[1] + '</button>';
+    }).join('') + '</div>';
+    var note = '<p class="muted center">' + (stale ? 'Saved copy · refreshing…' : 'Updated ' + ago(data.fetchedAt)) + ' · since ' + esc(data.since) + '</p>';
+    var html = '';
+    if (histTab === 'vouchers') {
+      html = data.vouchers.length ? data.vouchers.map(function (v) {
+        return '<div class="item"><div class="main"><b>' + esc(v.Vendor_Name) + ' · ' + esc(v.Category) + '</b>' +
+          '<div class="sub">' + esc(v.Date) + ' · ' + esc(v.Voucher_ID) + (v.Description ? ' · ' + esc(v.Description) : '') + '</div>' +
+          '<div class="sub">' + esc(v.Submitted_By) + (v.Voucher_Photo_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(v.Voucher_Photo_URL) + '">voucher</a>' : '') +
+          (v.Bill_Photo_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(v.Bill_Photo_URL) + '">bill</a>' : '') + '</div></div>' +
+          '<div class="amt">' + inr(v.Amount_INR) + '</div></div>';
+      }).join('') : '<div class="empty">No vouchers</div>';
+    } else if (histTab === 'due') {
+      var dueTotal = data.dueBills.filter(function (b) { return b.Status === 'DUE'; }).reduce(function (s, b) { return s + Number(b.Amount_INR || 0); }, 0);
+      html = '<div class="stat"><span>Total due</span><b>' + inr(dueTotal) + '</b></div>' + (data.dueBills.length ? data.dueBills.map(function (b) {
+        return '<div class="item"><div class="main"><b>' + esc(b.Vendor_Name) + '</b><div class="sub">' + esc(b.Date) + ' · ' + esc(b.Bill_ID) +
+          (b.Bill_No ? ' · Bill ' + esc(b.Bill_No) : '') + ' · ' + (b.Status === 'PAID' ? '<span class="pill ok">Paid ' + esc(b.Paid_On) + '</span>' : '<span class="pill warn">Due</span>') + '</div>' +
+          (b.Note ? '<div class="sub">' + esc(b.Note) + '</div>' : '') +
+          (b.Bill_Photo_URL ? '<div class="sub"><a target="_blank" rel="noopener" href="' + esc(b.Bill_Photo_URL) + '">bill photo</a></div>' : '') +
+          (b.Status === 'DUE' && isManager() ? '<button class="btn sm light" style="margin-top:6px" data-paid="' + esc(b.Bill_ID) + '">Mark paid</button>' : '') +
+          '</div><div class="amt">' + inr(b.Amount_INR) + '</div></div>';
+      }).join('') : '<div class="empty">No due bills</div>');
+    } else if (histTab === 'daily') {
+      html = data.dailyCash.length ? data.dailyCash.map(function (d) {
+        return '<div class="item"><div class="main"><b>' + esc(d.Date) + '</b><div class="sub">Added ' + inr(d.Cash_Added_For_Banking) +
+          ' · Collected ' + inr(d.Cash_Collected) + ' · Deposit ' + inr(d.Deposit) + '</div>' +
+          (d.Remarks ? '<div class="sub">' + esc(d.Remarks) + '</div>' : '') + '<div class="sub">' + esc(d.Submitted_By) + '</div></div></div>';
+      }).join('') : '<div class="empty">No daily cash entries</div>';
+    } else {
+      var month = today().slice(0, 7);
+      var byCat = {};
+      var mTotal = 0;
+      data.vouchers.filter(function (v) { return String(v.Date).slice(0, 7) === month; }).forEach(function (v) {
+        byCat[v.Category] = (byCat[v.Category] || 0) + Number(v.Amount_INR || 0);
+        mTotal += Number(v.Amount_INR || 0);
+      });
+      var cats = Object.keys(byCat).sort(function (a, b) { return byCat[b] - byCat[a]; });
+      html = '<div class="stat"><span>Petty expense this month</span><b>' + inr(mTotal) + '</b></div>' +
+        (cats.length ? cats.map(function (c) { return '<div class="stat"><span>' + esc(c) + '</span><span>' + inr(byCat[c]) + '</span></div>'; }).join('') : '<div class="empty">No vouchers this month</div>');
+    }
+    el.innerHTML = seg + '<div class="card list">' + html + '</div>' + note;
+    el.querySelectorAll('[data-t]').forEach(function (b) { b.onclick = function () { histTab = b.dataset.t; drawHistory(data, stale); }; });
+    el.querySelectorAll('[data-paid]').forEach(function (b) {
+      b.onclick = function () {
+        if (!confirm('Mark bill ' + b.dataset.paid + ' as paid today?')) return;
+        busy(b, true, 'Saving…');
+        OM.api.call('markDuePaid', { billId: b.dataset.paid, paidOn: today() }).then(function () { toast('Marked paid ✓'); viewHistory(); })
+          .catch(function (e) { busy(b, false); apiError(e); });
+      };
+    });
+  }
+
+  // ───────────── more / account ─────────────
+
+  function viewMore() {
+    var u = state.boot.user;
+    var installBtn = state.installPrompt ? '<button class="btn accent" id="install">⬇ Install app on this phone</button>' : '';
+    var ios = /iphone|ipad/i.test(navigator.userAgent) && !navigator.standalone
+      ? '<p class="muted">iPhone: tap Share ⎋ then “Add to Home Screen” to install.</p>' : '';
+    $app.innerHTML = header('More', { sub: false }) +
+      '<div class="card"><h2>Account</h2><div class="stat"><span>' + esc(u.name) + '</span><span class="pill">' + esc(u.role) + '</span></div>' +
+      '<div class="stat"><span>Username</span><span>' + esc(u.username) + '</span></div>' +
+      '<a class="btn light" href="#/reports">✉ Email reports' + (u.reportFrequency && u.reportFrequency !== 'OFF' ? ' · ' + esc(u.reportFrequency.toLowerCase()) : '') + '</a>' +
+      '<a class="btn light" href="#/password">Change password</a>' + installBtn + ios + '</div>' +
+      (isAdmin() ? '<div class="card"><h2>Admin</h2>' +
+        '<a class="btn light" href="#/admin/outlets">🏪 Outlets</a>' +
+        '<a class="btn light" href="#/admin/users">👤 Users & logins</a>' +
+        '<a class="btn light" href="#/admin/lists">📋 Vendors, categories, payment modes</a>' +
+        '<a class="btn light" href="#/admin/settings">⚙ Settings & share link</a></div>' : '') +
+      '<div class="card"><button class="btn light" id="refresh">↻ Refresh outlets & lists</button>' +
+      '<button class="btn danger" id="logout">Log out</button>' +
+      '<p class="muted center">Version ' + APP_VERSION + '</p></div>';
+    document.getElementById('logout').onclick = function () { logout(false); };
+    document.getElementById('refresh').onclick = function (ev) {
+      busy(ev.target, true, 'Refreshing…');
+      refreshBoot().then(function () { toast('Updated ✓'); render(); });
+    };
+    var ib = document.getElementById('install');
+    if (ib) ib.onclick = function () { state.installPrompt.prompt(); state.installPrompt = null; };
+  }
+
+  function viewPassword() {
+    $app.innerHTML = header('Change password', { back: '#/more', sub: false }) +
+      '<form class="card" id="pw"><label>Current password</label><input id="op" type="password" autocomplete="current-password" required>' +
+      '<label>New password (min 4)</label><input id="np" type="password" autocomplete="new-password" minlength="4" required>' +
+      '<label>New password again</label><input id="np2" type="password" autocomplete="new-password" required>' +
+      '<div id="pwErr" class="err"></div><button class="btn accent">Change password</button></form>';
+    document.getElementById('pw').onsubmit = function (ev) {
+      ev.preventDefault();
+      var np = document.getElementById('np').value;
+      if (np !== document.getElementById('np2').value) { document.getElementById('pwErr').textContent = 'New passwords do not match.'; return; }
+      var btn = ev.target.querySelector('button');
+      busy(btn, true);
+      OM.api.call('changePassword', { oldPassword: document.getElementById('op').value, newPassword: np })
+        .then(function (r) { return OM.db.put('kv', r.token, 'token'); })
+        .then(function () { toast('Password changed ✓'); location.hash = '#/more'; })
+        .catch(function (e) { busy(btn, false); document.getElementById('pwErr').textContent = e.message; });
+    };
+  }
+
+  function viewReports() {
+    var u = state.boot.user;
+    $app.innerHTML = header('Email reports', { back: '#/more', sub: false }) +
+      '<form class="card" id="rf"><p class="muted">Get a summary of vouchers, amounts by category, bills still due and missing daily cash days for ' +
+      (u.role === 'ADMIN' ? 'all outlets' : 'your outlets') + '.</p>' +
+      '<label>Your email</label><input id="ue" type="email" value="' + esc(u.email || '') + '" placeholder="name@example.com">' +
+      '<label>How often</label><select id="ufq">' + [['OFF','Off'],['DAILY','Daily'],['WEEKLY','Weekly (Mondays)'],['MONTHLY','Monthly (1st)']].map(function (f) {
+        return '<option value="' + f[0] + '"' + ((u.reportFrequency || 'OFF') === f[0] ? ' selected' : '') + '>' + f[1] + '</option>';
+      }).join('') + '</select>' +
+      '<p class="muted">Sent around 10 AM. Covers up to yesterday.</p>' +
+      '<div id="rErr" class="err"></div><button class="btn accent">Save</button>' +
+      '<button type="button" class="btn light" id="rtest">Send me a test report now</button></form>';
+    document.getElementById('rf').onsubmit = function (ev) {
+      ev.preventDefault();
+      var btn = ev.target.querySelector('button');
+      busy(btn, true);
+      OM.api.call('saveMyReports', { email: document.getElementById('ue').value, reportFrequency: document.getElementById('ufq').value })
+        .then(function (user) { state.boot.user = user; return OM.db.put('kv', state.boot, 'boot'); })
+        .then(function () { busy(btn, false); toast('Saved ✓'); })
+        .catch(function (e) { busy(btn, false); document.getElementById('rErr').textContent = e.message; });
+    };
+    document.getElementById('rtest').onclick = function (ev) {
+      busy(ev.target, true, 'Sending…');
+      OM.api.call('sendTestReport', {}).then(function (r) { busy(ev.target, false); toast('Sent to ' + r.sentTo + ' ✓'); })
+        .catch(function (e) { busy(ev.target, false); document.getElementById('rErr').textContent = e.message; });
+    };
+  }
+
+  // ───────────── admin ─────────────
+
+  function viewAdminOutlets(editId) {
+    var outlets = state.boot.outlets;
+    if (editId !== undefined) {
+      var o = outlets.filter(function (x) { return x.id === editId; })[0] || { id: '', code: '', name: '', area: '', openingImprest: 0, active: true };
+      $app.innerHTML = header(o.id ? 'Edit outlet' : 'New outlet', { back: '#/admin/outlets', sub: false }) +
+        '<form class="card" id="of"><label>Outlet name *</label><input id="oname" required value="' + esc(o.name) + '" placeholder="e.g. New Palasia">' +
+        '<label>Short code * (2–6 letters, used in voucher numbers)</label><input id="ocode" required value="' + esc(o.code) + '" placeholder="e.g. NPL" style="text-transform:uppercase">' +
+        '<label>Area / city</label><input id="oarea" value="' + esc(o.area) + '" placeholder="e.g. Indore, MP">' +
+        '<label>Opening imprest (₹)</label><input id="oimp" type="number" step="0.01" value="' + esc(o.openingImprest) + '">' +
+        '<label class="check"><input type="checkbox" id="oact"' + (o.active ? ' checked' : '') + '> Active</label>' +
+        '<div id="oErr" class="err"></div><button class="btn accent">Save outlet</button>' +
+        (o.id ? '<button type="button" class="btn danger" id="odel">Delete outlet</button>' : '') + '</form>';
+      var odel = document.getElementById('odel');
+      if (odel) odel.onclick = function () {
+        if (!confirm('Delete outlet ' + o.name + '? Only possible if it has no entries.')) return;
+        busy(odel, true);
+        OM.api.call('deleteOutlet', { id: o.id }).then(saveBoot).then(function () { toast('Outlet deleted'); location.hash = '#/admin/outlets'; })
+          .catch(function (e) { busy(odel, false); document.getElementById('oErr').textContent = e.message; });
+      };
+      document.getElementById('of').onsubmit = function (ev) {
+        ev.preventDefault();
+        var btn = ev.target.querySelector('button');
+        busy(btn, true);
+        OM.api.call('saveOutlet', {
+          id: o.id, name: document.getElementById('oname').value, code: document.getElementById('ocode').value,
+          area: document.getElementById('oarea').value, openingImprest: document.getElementById('oimp').value,
+          active: document.getElementById('oact').checked
+        }).then(saveBoot).then(function () { toast('Outlet saved ✓'); location.hash = '#/admin/outlets'; })
+          .catch(function (e) { busy(btn, false); document.getElementById('oErr').textContent = e.message; });
+      };
+      return;
+    }
+    $app.innerHTML = header('Outlets', { back: '#/more', sub: false }) +
+      '<div class="card list">' + (outlets.length ? outlets.map(function (x) {
+        return '<div class="item"><div class="main"><b>' + esc(x.name) + '</b><div class="sub">' + esc(x.code) + ' · ' + esc(x.area || '—') +
+          (x.active ? '' : ' · <span class="pill bad">Inactive</span>') + '</div></div><a class="btn sm light" href="#/admin/outlets/' + esc(x.id) + '">Edit</a></div>';
+      }).join('') : '<div class="empty">No outlets yet</div>') + '</div>' +
+      '<a class="btn accent" href="#/admin/outlets/new">+ Add outlet</a>';
+  }
+
+  var usersCache = null;
+  function viewAdminUsers(editId) {
+    var load = usersCache && editId !== undefined ? Promise.resolve(usersCache) : OM.api.call('listUsers', {});
+    $app.innerHTML = header('Users', { back: editId !== undefined ? '#/admin/users' : '#/more', sub: false }) + '<div class="empty">Loading…</div>';
+    load.then(function (users) {
+      usersCache = users;
+      if (editId !== undefined) return drawUserForm(users.filter(function (u) { return u.id === editId; })[0]);
+      var name = function (id) { var o = state.boot.outlets.filter(function (x) { return x.id === id; })[0]; return o ? o.name : id; };
+      $app.innerHTML = header('Users', { back: '#/more', sub: false }) +
+        '<div class="card list">' + users.map(function (u) {
+          var outs = u.outletIds === 'ALL' ? 'All outlets' : u.outletIds.split(',').filter(String).map(name).join(', ');
+          return '<div class="item"><div class="main"><b>' + esc(u.name) + ' <span class="pill">' + esc(u.role) + '</span>' + (u.active ? '' : ' <span class="pill bad">Off</span>') + '</b>' +
+            '<div class="sub">@' + esc(u.username) + ' · ' + esc(outs) + '</div><div class="sub">' + (u.email ? '✉ ' + esc(u.email) + ' · ' + esc(u.reportFrequency) : 'No email') + ' · Last login: ' + esc(u.lastLogin || 'never') + '</div></div>' +
+            '<a class="btn sm light" href="#/admin/users/' + esc(u.id) + '">Edit</a></div>';
+        }).join('') + '</div><a class="btn accent" href="#/admin/users/new">+ Add user</a>';
+    }).catch(apiError);
+  }
+
+  function drawUserForm(u) {
+    u = u || { id: '', name: '', username: '', role: 'STAFF', outletIds: '', active: true, email: '', reportFrequency: 'OFF' };
+    var mine = u.outletIds.split(',');
+    $app.innerHTML = header(u.id ? 'Edit user' : 'New user', { back: '#/admin/users', sub: false }) +
+      '<form class="card" id="uf"><label>Full name *</label><input id="un" required value="' + esc(u.name) + '">' +
+      '<label>Username * (for login)</label><input id="uu" required autocapitalize="none" value="' + esc(u.username) + '">' +
+      '<label>' + (u.id ? 'New password (leave blank to keep)' : 'Password * (min 4)') + '</label><input id="up" type="text" autocomplete="off">' +
+      '<label>Role</label><select id="ur">' + ['STAFF', 'MANAGER', 'ADMIN'].map(function (r) {
+        return '<option' + (u.role === r ? ' selected' : '') + '>' + r + '</option>';
+      }).join('') + '</select>' +
+      '<p class="muted">STAFF: add entries. MANAGER: also mark bills paid & add vendors. ADMIN: everything, all outlets.</p>' +
+      '<label>Outlets</label><div id="uo">' + state.boot.outlets.map(function (o) {
+        return '<label class="check"><input type="checkbox" value="' + esc(o.id) + '"' + (mine.indexOf(o.id) !== -1 ? ' checked' : '') + '> ' + esc(o.name) + '</label>';
+      }).join('') + '</div>' +
+      '<label>Email (for reports)</label><input id="ue" type="email" value="' + esc(u.email || '') + '" placeholder="name@example.com">' +
+      '<label>Email reports</label><select id="ufq">' + [['OFF','Off'],['DAILY','Daily'],['WEEKLY','Weekly (Mondays)'],['MONTHLY','Monthly (1st)']].map(function (f) {
+        return '<option value="' + f[0] + '"' + ((u.reportFrequency || 'OFF') === f[0] ? ' selected' : '') + '>' + f[1] + '</option>';
+      }).join('') + '</select>' +
+      '<label class="check"><input type="checkbox" id="ua"' + (u.active ? ' checked' : '') + '> Active (can log in)</label>' +
+      '<div id="uErr" class="err"></div><button class="btn accent">Save user</button>' +
+      (u.id && u.id !== state.boot.user.id ? '<button type="button" class="btn danger" id="udel">Delete user</button>' : '') + '</form>';
+    var del = document.getElementById('udel');
+    if (del) del.onclick = function () {
+      if (!confirm('Delete user ' + u.username + '? Their saved entries stay. This cannot be undone.')) return;
+      busy(del, true);
+      OM.api.call('deleteUser', { id: u.id }).then(function (users) { usersCache = users; toast('User deleted'); location.hash = '#/admin/users'; })
+        .catch(function (e) { busy(del, false); document.getElementById('uErr').textContent = e.message; });
+    };
+    document.getElementById('uf').onsubmit = function (ev) {
+      ev.preventDefault();
+      var btn = ev.target.querySelector('button');
+      busy(btn, true);
+      var outs = Array.prototype.map.call(document.querySelectorAll('#uo input:checked'), function (c) { return c.value; });
+      OM.api.call('saveUser', {
+        id: u.id, name: document.getElementById('un').value, username: document.getElementById('uu').value,
+        password: document.getElementById('up').value, role: document.getElementById('ur').value,
+        outletIds: outs, active: document.getElementById('ua').checked,
+        email: document.getElementById('ue').value, reportFrequency: document.getElementById('ufq').value
+      }).then(function (users) { usersCache = users; toast('User saved ✓'); location.hash = '#/admin/users'; })
+        .catch(function (e) { busy(btn, false); document.getElementById('uErr').textContent = e.message; });
+    };
+  }
+
+  var listTab = 'VENDOR';
+  function viewAdminLists() {
+    var items = (state.boot.lists[listTab] || []).slice().sort(function (a, b) { return a.value.localeCompare(b.value); });
+    $app.innerHTML = header('Lists', { back: '#/more', sub: false }) +
+      '<div class="seg">' + [['VENDOR', 'Vendors'], ['CATEGORY', 'Categories'], ['PAYMENT_MODE', 'Payment modes']].map(function (t) {
+        return '<button data-l="' + t[0] + '" class="' + (listTab === t[0] ? 'on' : '') + '">' + t[1] + '</button>';
+      }).join('') + '</div>' +
+      '<form class="card" id="lf"><div class="row"><input id="lv" placeholder="Add new…" required><button class="btn sm accent" style="flex:0 0 auto">Add</button></div></form>' +
+      '<div class="card list">' + (items.length ? items.map(function (l) {
+        return '<div class="item"><div class="main"><b>' + esc(l.value) + '</b>' + (l.outletId ? '<div class="sub">Only ' + esc(l.outletId) + '</div>' : '') + '</div>' +
+          '<label class="check" style="margin:0"><input type="checkbox" data-v="' + esc(l.value) + '" data-o="' + esc(l.outletId) + '"' + (l.active ? ' checked' : '') + '> On</label></div>';
+      }).join('') : '<div class="empty">Empty</div>') + '</div>';
+    $app.querySelectorAll('[data-l]').forEach(function (b) { b.onclick = function () { listTab = b.dataset.l; viewAdminLists(); }; });
+    document.getElementById('lf').onsubmit = function (ev) {
+      ev.preventDefault();
+      var v = document.getElementById('lv').value.trim();
+      if (!v) return;
+      OM.api.call('addListValue', { type: listTab, value: v, outletId: '' }).then(function (lists) {
+        state.boot.lists = lists; OM.db.put('kv', state.boot, 'boot'); toast('Added ✓'); viewAdminLists();
+      }).catch(apiError);
+    };
+    $app.querySelectorAll('[data-v]').forEach(function (c) {
+      c.onchange = function () {
+        OM.api.call('saveList', { type: listTab, value: c.dataset.v, outletId: c.dataset.o, active: c.checked }).then(function (lists) {
+          state.boot.lists = lists; OM.db.put('kv', state.boot, 'boot');
+        }).catch(function (e) { c.checked = !c.checked; apiError(e); });
+      };
+    });
+  }
+
+  function viewAdminSettings() {
+    var s = state.boot.settings || {};
+    OM.db.get('kv', 'apiUrl').then(function (saved) {
+      var api = saved || (self.OM_CONFIG && self.OM_CONFIG.apiUrl) || '';
+      var base = location.origin + location.pathname;
+      var share = (self.OM_CONFIG && self.OM_CONFIG.apiUrl) ? base : base + '?server=' + encodeURIComponent(api);
+      $app.innerHTML = header('Settings', { back: '#/more', sub: false }) +
+        '<div class="card"><h2>Share with staff</h2><p class="muted">Send this link. They open it, log in, then install.</p>' +
+        '<input readonly id="shareLink" value="' + esc(share) + '"><button class="btn light" id="copy">Copy link</button></div>' +
+        '<form class="card" id="sf"><h2>Alerts</h2><label>Email for server error alerts</label><input id="se" type="email" value="' + esc(s.Notification_Email || '') + '">' +
+        '<label>Company name (shown nowhere else yet)</label><input id="sc" value="' + esc(s.Company_Name || '') + '">' +
+        '<button class="btn accent">Save</button></form>';
+      document.getElementById('copy').onclick = function () {
+        var i = document.getElementById('shareLink'); i.select();
+        (navigator.clipboard ? navigator.clipboard.writeText(i.value) : Promise.reject()).then(function () { toast('Copied ✓'); }, function () { document.execCommand('copy'); toast('Copied ✓'); });
+      };
+      document.getElementById('sf').onsubmit = function (ev) {
+        ev.preventDefault();
+        OM.api.call('saveSettings', { Notification_Email: document.getElementById('se').value, Company_Name: document.getElementById('sc').value })
+          .then(function (st) { state.boot.settings = st; OM.db.put('kv', state.boot, 'boot'); toast('Saved ✓'); }).catch(apiError);
+      };
+    });
+  }
+
+  // ───────────── router ─────────────
+
+  function render() {
+    var parts = location.hash.replace(/^#\//, '').split('/');
+    var r = parts[0] || 'home';
+    OM.db.get('kv', 'token').then(function (token) {
+      if (!token || !state.boot) { if (r !== 'login') location.hash = '#/login'; return viewLogin(); }
+      if (r === 'login') { location.hash = '#/home'; r = 'home'; }
+      document.getElementById('tabs').hidden = false;
+      document.querySelectorAll('.tabs a').forEach(function (a) { a.classList.toggle('on', a.dataset.tab === r); });
+      window.scrollTo(0, 0);
+      if (r === 'new' && FORMS[parts[1]]) return viewForm(parts[1]);
+      if (r === 'uploads') return viewUploads();
+      if (r === 'history') return viewHistory();
+      if (r === 'more') return viewMore();
+      if (r === 'password') return viewPassword();
+      if (r === 'reports') return viewReports();
+      if (r === 'admin' && isAdmin()) {
+        var id = parts[2] === 'new' ? '' : parts[2];
+        if (parts[1] === 'outlets') return viewAdminOutlets(id);
+        if (parts[1] === 'users') return viewAdminUsers(id);
+        if (parts[1] === 'lists') return viewAdminLists();
+        if (parts[1] === 'settings') return viewAdminSettings();
+      }
+      return viewHome();
+    });
+  }
+
+  function netBanner() {
+    var n = document.getElementById('net');
+    n.hidden = navigator.onLine;
+    n.textContent = 'Offline — entries are saved on this phone and upload automatically';
+  }
+
+  // ───────────── start ─────────────
+
+  function start() {
+    var params = new URLSearchParams(location.search);
+    var server = params.get('server');
+    var setServer = Promise.resolve();
+    if (server) {
+      if (/^AKfy[\w-]+$/.test(server)) server = 'https://script.google.com/macros/s/' + server + '/exec';
+      if (/^https:\/\/script\.google\.com\/macros\/s\/[\w-]+\/exec$/.test(server)) {
+        setServer = OM.db.put('kv', server, 'apiUrl');
+      }
+      history.replaceState(null, '', location.pathname + location.hash);
+    }
+    Promise.all([setServer, OM.db.get('kv', 'boot'), OM.db.get('kv', 'outletId')]).then(function (r) {
+      state.boot = r[1] || null;
+      state.outletId = r[2] || '';
+      if (state.boot) saveBoot(state.boot);
+      return refreshCounts();
+    }).then(function () {
+      render();
+      OM.db.get('kv', 'token').then(function (t) { if (t) { refreshBoot().then(function () { rerenderIfLive(); }); kickSync(false); } });
+      OM.sync.prune();
+    }).catch(function (e) {
+      $app.innerHTML = '<div class="card banner bad">This browser blocked offline storage (' + esc(e.message) + '). Open the link in Chrome or Safari, not in private mode.</div>';
+    });
+
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('sw.js').catch(function (e) { console.warn('SW failed', e); });
+      navigator.serviceWorker.addEventListener('message', function (e) {
+        if (e.data && e.data.type === 'synced') refreshCounts().then(rerenderIfLive);
+      });
+      navigator.serviceWorker.ready.then(function (reg) {
+        if (reg.periodicSync) reg.periodicSync.register('om-outbox', { minInterval: 15 * 60000 }).catch(function () {});
+      });
+    }
+    if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+
+    window.addEventListener('hashchange', render);
+    window.addEventListener('online', function () { netBanner(); kickSync(true); });
+    window.addEventListener('offline', netBanner);
+    document.addEventListener('visibilitychange', function () { if (!document.hidden && navigator.onLine) kickSync(false); });
+    window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); state.installPrompt = e; });
+    setInterval(function () { if (navigator.onLine) kickSync(false); }, 60000);
+    netBanner();
+  }
+
+  start();
+})();

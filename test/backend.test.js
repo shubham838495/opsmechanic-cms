@@ -1,0 +1,173 @@
+/* Runs backend/Code.gs against the in-memory mock. `node test/backend.test.js` */
+'use strict';
+const path = require('path');
+const assert = require('assert');
+const { createContext } = require('./gas-mock');
+
+const seed = [
+  { code: 'USN', name: 'Usha Nagar', area: 'Indore, MP', username: 'ushanagar', password: '1234' },
+  { code: 'NPL', name: 'New Palasia', area: 'Indore, MP', username: 'newpalasia', password: '1234' }
+];
+const g = createContext({ codePath: path.join(__dirname, '../backend/Code.gs'), seed });
+let pass = 0;
+function ok(name, fn) { fn(); pass++; console.log('  ✓ ' + name); }
+
+const msg = g.setup();
+const adminPass = /password: (\S+)/.exec(msg)[1];
+const today = g.fmtDate_(new Date());
+const yesterday = g.fmtDate_(new Date(Date.now() - 86400000));
+const tinyJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64');
+
+ok('setup creates tables, seed outlets/users, admin and report trigger', () => {
+  const ss = g.__state.getSS();
+  ['Outlets', 'Users', 'Vouchers', 'Due_Bills', 'Daily_Cash', 'Logs'].forEach((n) => assert(ss.getSheetByName(n), n));
+  assert(!ss.getSheetByName('Sheet1'));
+  assert.strictEqual(g.readAll_('Outlets').length, 2);
+  assert.strictEqual(g.readAll_('Users').length, 3);
+  assert.strictEqual(g.__state.triggers.length, 1);
+});
+
+ok('setup is safe to run twice', () => {
+  g.setup();
+  assert.strictEqual(g.readAll_('Outlets').length, 2);
+  assert.strictEqual(g.readAll_('Users').length, 3);
+  assert.strictEqual(g.__state.triggers.length, 1);
+});
+
+let staff, admin;
+ok('login: wrong password refused, right one works', () => {
+  assert.strictEqual(g.post({ action: 'login', data: { username: 'ushanagar', password: 'x' } }).code, 'VALIDATION');
+  staff = g.post({ action: 'login', data: { username: 'UshaNagar', password: '1234' } });
+  assert(staff.ok, JSON.stringify(staff));
+  assert.strictEqual(staff.data.bootstrap.outlets.length, 1, 'staff sees only own outlet');
+  admin = g.post({ action: 'login', data: { username: 'admin', password: adminPass } });
+  assert(admin.ok);
+  assert.strictEqual(admin.data.bootstrap.outlets.length, 2);
+});
+
+const S = () => staff.data.token, A = () => admin.data.token;
+const usn = () => staff.data.bootstrap.outlets[0].id;
+const npl = () => admin.data.bootstrap.outlets.find((o) => o.code === 'NPL').id;
+
+ok('no token / forged token refused', () => {
+  assert.strictEqual(g.post({ action: 'bootstrap' }).code, 'AUTH');
+  assert.strictEqual(g.post({ action: 'bootstrap', token: S().split('.')[0] + '.AAAA' }).code, 'AUTH');
+});
+
+ok('lockout after 5 wrong passwords', () => {
+  for (let i = 0; i < 5; i++) g.post({ action: 'login', data: { username: 'newpalasia', password: 'bad' } });
+  assert.strictEqual(g.post({ action: 'login', data: { username: 'newpalasia', password: '1234' } }).code, 'LOCKED');
+  g.CacheService.getScriptCache().remove('fails_newpalasia');
+});
+
+let v1;
+ok('voucher saves with photos into outlet/month folder', () => {
+  v1 = g.post({ action: 'submitVoucher', token: S(), data: {
+    clientId: 'aaaaaaaa-1111-2222-3333-444444444444', outletId: usn(), date: today, vendor: 'Milk', category: 'Milk',
+    amount: '1180', paymentMode: 'Imprest Cash', createdAt: new Date().toISOString(),
+    photos: { voucher: { data: tinyJpeg, mime: 'image/jpeg' }, bill: { data: tinyJpeg, mime: 'image/jpeg' } } } });
+  assert(v1.ok, JSON.stringify(v1));
+  assert(/^VCH-USN-\d{6}-001$/.test(v1.data.id), v1.data.id);
+  assert.strictEqual(g.__state.files.length, 2);
+  assert(g.__state.files[0].path.indexOf('Photos/USN — Usha Nagar/' + today.slice(0, 7)) === 0, g.__state.files[0].path);
+  assert(String(v1.data.record.Voucher_Photo_URL).startsWith('https://drive.google.com/'));
+});
+
+ok('same Client_ID again = no duplicate row, no extra photo', () => {
+  const again = g.post({ action: 'submitVoucher', token: S(), data: {
+    clientId: 'aaaaaaaa-1111-2222-3333-444444444444', outletId: usn(), date: today, vendor: 'Milk', category: 'Milk',
+    amount: '1180', photos: { voucher: { data: tinyJpeg, mime: 'image/jpeg' } } } });
+  assert(again.ok && again.data.duplicate);
+  assert.strictEqual(again.data.id, v1.data.id);
+  assert.strictEqual(g.readAll_('Vouchers').length, 1);
+  assert.strictEqual(g.__state.files.length, 2);
+});
+
+ok('validation: future date, missing photo, zero amount, other outlet', () => {
+  const base = { clientId: 'bbbbbbbb-1111', outletId: usn(), date: today, vendor: 'X', category: 'Milk', amount: 10,
+    photos: { voucher: { data: tinyJpeg, mime: 'image/jpeg' } } };
+  assert.strictEqual(g.post({ action: 'submitVoucher', token: S(), data: Object.assign({}, base, { date: '2099-01-01' }) }).code, 'VALIDATION');
+  assert.strictEqual(g.post({ action: 'submitVoucher', token: S(), data: Object.assign({}, base, { photos: {} }) }).code, 'VALIDATION');
+  assert.strictEqual(g.post({ action: 'submitVoucher', token: S(), data: Object.assign({}, base, { amount: 0 }) }).code, 'VALIDATION');
+  assert.strictEqual(g.post({ action: 'submitVoucher', token: S(), data: Object.assign({}, base, { outletId: npl() }) }).code, 'FORBIDDEN');
+  assert.strictEqual(g.readAll_('Vouchers').length, 1);
+});
+
+ok('due bill + daily cash save; second daily cash same day refused', () => {
+  const d = g.post({ action: 'submitDueBill', token: S(), data: { clientId: 'cccccccc-1', outletId: usn(), date: today, vendor: 'Freshville', amount: 500 } });
+  assert(d.ok && /^DUE-USN-/.test(d.data.id), JSON.stringify(d));
+  const c = g.post({ action: 'submitDailyCash', token: S(), data: { clientId: 'dddddddd-1', outletId: usn(), date: today, cashAdded: 100, cashCollected: 2000, deposit: 1500 } });
+  assert(c.ok, JSON.stringify(c));
+  const c2 = g.post({ action: 'submitDailyCash', token: S(), data: { clientId: 'dddddddd-2', outletId: usn(), date: today, cashAdded: 1 } });
+  assert.strictEqual(c2.code, 'VALIDATION');
+});
+
+ok('roles: staff cannot mark paid / manage users; admin can', () => {
+  const bill = g.readAll_('Due_Bills')[0].Bill_ID;
+  assert.strictEqual(g.post({ action: 'markDuePaid', token: S(), data: { billId: bill } }).code, 'FORBIDDEN');
+  assert.strictEqual(g.post({ action: 'listUsers', token: S() }).code, 'FORBIDDEN');
+  assert(g.post({ action: 'markDuePaid', token: A(), data: { billId: bill } }).ok);
+  assert.strictEqual(g.readAll_('Due_Bills')[0].Status, 'PAID');
+});
+
+ok('history returns own outlet data only', () => {
+  const h = g.post({ action: 'history', token: S(), data: { outletId: usn() } });
+  assert(h.ok);
+  assert.strictEqual(h.data.vouchers.length, 1);
+  assert.strictEqual(g.post({ action: 'history', token: S(), data: { outletId: npl() } }).code, 'FORBIDDEN');
+});
+
+let newAdminId;
+ok('admin: create outlet, second admin, delete unused outlet, refuse delete of used one', () => {
+  const r = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Test', code: 'TST', area: 'X' } });
+  assert(r.ok);
+  const tst = r.data.outlets.find((o) => o.code === 'TST').id;
+  const users = g.post({ action: 'saveUser', token: A(), data: { name: 'Area Admin', username: 'areaadmin', password: '1234', role: 'ADMIN',
+    email: 'area@example.com', reportFrequency: 'WEEKLY' } });
+  assert(users.ok, JSON.stringify(users));
+  newAdminId = users.data.find((u) => u.username === 'areaadmin').id;
+  const del = g.post({ action: 'deleteOutlet', token: A(), data: { id: tst } });
+  assert(del.ok && !del.data.outlets.some((o) => o.id === tst));
+  assert.strictEqual(g.post({ action: 'deleteOutlet', token: A(), data: { id: usn() } }).code, 'VALIDATION');
+});
+
+ok('admin: delete user; cannot delete self', () => {
+  const me = admin.data.bootstrap.user.id;
+  assert.strictEqual(g.post({ action: 'deleteUser', token: A(), data: { id: me } }).code, 'VALIDATION');
+  const r = g.post({ action: 'deleteUser', token: A(), data: { id: newAdminId } });
+  assert(r.ok && !r.data.some((u) => u.id === newAdminId));
+});
+
+ok('password change invalidates old session', () => {
+  const r = g.post({ action: 'changePassword', token: S(), data: { oldPassword: '1234', newPassword: '5678' } });
+  assert(r.ok);
+  assert.strictEqual(g.post({ action: 'bootstrap', token: S() }).code, 'AUTH');
+  assert(g.post({ action: 'bootstrap', token: r.data.token }).ok);
+  staff.data.token = r.data.token;
+  g.post({ action: 'changePassword', token: S(), data: { oldPassword: '5678', newPassword: '1234' } });
+});
+
+ok('email reports: save own settings, test send, scheduled daily send once', () => {
+  const s = g.post({ action: 'saveMyReports', token: A(), data: { email: 'boss@example.com', reportFrequency: 'DAILY' } });
+  assert(s.ok && s.data.reportFrequency === 'DAILY');
+  assert.strictEqual(g.post({ action: 'saveMyReports', token: A(), data: { email: 'bad', reportFrequency: 'DAILY' } }).code, 'VALIDATION');
+  // A voucher dated yesterday so the daily report has content.
+  g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'eeeeeeee-1', outletId: usn(), date: yesterday, vendor: 'Ice', category: 'Ice',
+    amount: 250, photos: { voucher: { data: tinyJpeg, mime: 'image/jpeg' } } } });
+  const before = g.__state.mails.length;
+  assert(g.post({ action: 'sendTestReport', token: A() }).ok);
+  g.sendScheduledReports();
+  g.sendScheduledReports();
+  const sent = g.__state.mails.slice(before);
+  assert.strictEqual(sent.length, 2, 'test + one scheduled (not two)');
+  assert(sent[1].htmlBody.indexOf('₹250') !== -1, 'report includes yesterday voucher');
+  assert(sent[1].htmlBody.indexOf('Usha Nagar') !== -1);
+});
+
+ok('server errors are logged as ERROR', () => {
+  const r = g.post({ action: 'login', data: null });
+  assert.strictEqual(r.code, 'VALIDATION');
+  assert(g.readAll_('Logs').length > 5);
+});
+
+console.log('\n' + pass + ' backend checks passed');

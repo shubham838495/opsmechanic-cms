@@ -1,0 +1,989 @@
+/**
+ * Ops Mechanic CMS — backend (Google Apps Script web app).
+ *
+ * The PWA (web/) talks to this script over HTTPS. This script:
+ *   - owns the database spreadsheet and the photo folder, both in YOUR Drive
+ *   - checks logins and roles
+ *   - saves vouchers, due bills and daily cash entries
+ *   - ignores a record it has already saved (same Client_ID), so a phone that
+ *     retries an upload on a bad connection never creates a duplicate
+ *
+ * First-time setup: run setup() once from the editor. See docs/SETUP.md.
+ * Nothing secret is written in this file: IDs and keys live in Script Properties.
+ */
+
+// ───────────────────────── constants ─────────────────────────
+
+var APP_NAME = 'Ops Mechanic CMS';
+var TZ = 'Asia/Kolkata';
+var TOKEN_DAYS = 30;            // a phone stays logged in (and can work offline) this long
+var HASH_ROUNDS = 200;          // password hashing rounds
+var MAX_LOGIN_FAILS = 5;        // then the username is locked for LOCK_MINUTES
+var LOCK_MINUTES = 15;
+var MAX_PHOTO_BYTES = 8 * 1024 * 1024;
+
+var ROLES = ['ADMIN', 'MANAGER', 'STAFF'];
+var FREQUENCIES = ['OFF', 'DAILY', 'WEEKLY', 'MONTHLY'];   // WEEKLY = Mondays, MONTHLY = 1st of month
+var REPORT_HOUR = 10;                                       // reports go out around 10 AM IST
+
+/**
+ * Optional: outlets and users to create the first time setup() runs.
+ * Leave empty in the shared code; fill it only in your own Apps Script copy.
+ * Each entry: { code, name, area, username, password }
+ * One STAFF login is made per outlet. Anything that already exists is skipped.
+ */
+var FIRST_RUN_OUTLETS = [];
+
+var SCHEMA = {
+  Outlets:    ['Outlet_ID', 'Outlet_Code', 'Outlet_Name', 'Area', 'Opening_Imprest', 'Active', 'Created_At'],
+  Users:      ['User_ID', 'Name', 'Username', 'Pass_Hash', 'Salt', 'Role', 'Outlet_IDs', 'Active', 'Created_At', 'Last_Login',
+               'Email', 'Report_Frequency', 'Last_Report_Sent'],
+  Lists:      ['Type', 'Value', 'Outlet_ID', 'Active'],
+  Vouchers:   ['Voucher_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Vendor_Name', 'Category',
+               'Description', 'Amount_INR', 'Bill_Ref_No', 'Payment_Mode', 'Submitted_By',
+               'Voucher_Photo_URL', 'Bill_Photo_URL', 'Created_On_Device', 'Synced_At', 'Status'],
+  Due_Bills:  ['Bill_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Vendor_Name', 'Amount_INR',
+               'Bill_No', 'Bill_Photo_URL', 'Note', 'Submitted_By', 'Created_On_Device', 'Synced_At',
+               'Status', 'Paid_On', 'Paid_By'],
+  Daily_Cash: ['Entry_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Cash_Added_For_Banking',
+               'Cash_Collected', 'Deposit', 'Remarks', 'Submitted_By', 'Created_On_Device', 'Synced_At'],
+  Settings:   ['Key', 'Value'],
+  Logs:       ['Timestamp', 'Level', 'Action', 'User', 'Message', 'Details']
+};
+
+// Columns kept as plain text so Sheets never turns "2026-12-07" or "00123" into something else.
+var TEXT_COLUMNS = ['Outlet_ID', 'Outlet_Code', 'User_ID', 'Username', 'Outlet_IDs', 'Value', 'Voucher_ID',
+  'Client_ID', 'Date', 'Bill_Ref_No', 'Bill_ID', 'Bill_No', 'Entry_ID', 'Key', 'Created_On_Device',
+  'Synced_At', 'Paid_On', 'Created_At', 'Last_Login', 'Timestamp', 'Last_Report_Sent'];
+
+var DEFAULT_LISTS = {
+  CATEGORY: ['Raw Material', 'Milk', 'Ice', 'Bakery Purchase', 'Water', 'Cleaning', 'Maintenance',
+             'Transport', 'Staff Advance', 'Misc.'],
+  PAYMENT_MODE: ['Imprest Cash', 'UPI']
+};
+
+// ───────────────────────── errors ─────────────────────────
+
+/** An error the phone should show to the user and NOT retry (bad input, no permission). */
+function UserError(code, message) {
+  this.code = code;
+  this.message = message;
+}
+
+function fail_(code, message) { throw new UserError(code, message); }
+
+// ───────────────────────── HTTP entry points ─────────────────────────
+
+function doGet() {
+  return json_({ ok: true, data: { app: APP_NAME, status: 'running', configured: isConfigured_() } });
+}
+
+function doPost(e) {
+  var action = '(unknown)';
+  var who = '';
+  try {
+    if (!isConfigured_()) fail_('NOT_CONFIGURED', 'Server is not set up yet. Run setup() in the Apps Script editor.');
+    var body;
+    try {
+      body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    } catch (parseErr) {
+      fail_('BAD_REQUEST', 'Request was not valid JSON.');
+    }
+    action = String(body.action || '');
+    var handler = ACTIONS[action];
+    if (!handler) fail_('BAD_REQUEST', 'Unknown action: ' + action);
+
+    var user = null;
+    if (handler.auth !== false) {
+      user = authenticate_(body.token);
+      who = user.Username;
+      if (handler.roles && handler.roles.indexOf(user.Role) === -1) {
+        fail_('FORBIDDEN', 'Your role (' + user.Role + ') cannot do this.');
+      }
+    }
+    var data = handler.fn(body.data || {}, user);
+    return json_({ ok: true, data: data });
+  } catch (err) {
+    if (err instanceof UserError) {
+      if (err.code !== 'AUTH') log_('WARN', action, who, err.message, '');
+      return json_({ ok: false, code: err.code, error: err.message });
+    }
+    // Unexpected: log, alert the owner, tell the phone to retry later.
+    var detail = (err && err.stack) ? String(err.stack) : String(err);
+    log_('ERROR', action, who, String(err && err.message || err), detail);
+    notifyOwner_(action, String(err && err.message || err), detail);
+    return json_({ ok: false, code: 'SERVER', error: 'Server error: ' + String(err && err.message || err) });
+  }
+}
+
+var ACTIONS = {
+  login:            { auth: false, fn: login_ },
+  bootstrap:        { fn: bootstrap_ },
+  changePassword:   { fn: changePassword_ },
+  submitVoucher:    { fn: submitVoucher_ },
+  submitDueBill:    { fn: submitDueBill_ },
+  submitDailyCash:  { fn: submitDailyCash_ },
+  history:          { fn: history_ },
+  markDuePaid:      { fn: markDuePaid_, roles: ['ADMIN', 'MANAGER'] },
+  addListValue:     { fn: addListValue_, roles: ['ADMIN', 'MANAGER'] },
+  saveList:         { fn: saveList_, roles: ['ADMIN'] },
+  saveOutlet:       { fn: saveOutlet_, roles: ['ADMIN'] },
+  listUsers:        { fn: listUsers_, roles: ['ADMIN'] },
+  saveUser:         { fn: saveUser_, roles: ['ADMIN'] },
+  saveSettings:     { fn: saveSettings_, roles: ['ADMIN'] },
+  deleteUser:       { fn: deleteUser_, roles: ['ADMIN'] },
+  deleteOutlet:     { fn: deleteOutlet_, roles: ['ADMIN'] },
+  saveMyReports:    { fn: saveMyReports_ },
+  sendTestReport:   { fn: sendTestReport_ }
+};
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}
+
+// ───────────────────────── setup ─────────────────────────
+
+/**
+ * Run once from the Apps Script editor (select "setup", press Run).
+ * Creates the database spreadsheet, the photo folder and the first admin user
+ * in the Google account that runs it. Safe to run again: it never deletes data,
+ * it only adds whatever is missing.
+ */
+function setup() {
+  var props = PropertiesService.getScriptProperties();
+  var db;
+  if (props.getProperty('DB_ID')) {
+    db = SpreadsheetApp.openById(props.getProperty('DB_ID'));
+  } else {
+    db = SpreadsheetApp.create(APP_NAME + ' — Data');
+    props.setProperty('DB_ID', db.getId());
+  }
+  Object.keys(SCHEMA).forEach(function (name) { ensureSheet_(db, name); });
+  var blank = db.getSheetByName('Sheet1');
+  if (blank && db.getSheets().length > 1) db.deleteSheet(blank);
+
+  if (!props.getProperty('PHOTO_FOLDER_ID')) {
+    var folder = DriveApp.createFolder(APP_NAME + ' — Photos');
+    props.setProperty('PHOTO_FOLDER_ID', folder.getId());
+  }
+  if (!props.getProperty('TOKEN_SECRET')) props.setProperty('TOKEN_SECRET', randomString_(48));
+  if (!props.getProperty('PEPPER')) props.setProperty('PEPPER', randomString_(32));
+
+  if (readAll_('Lists').length === 0) {
+    Object.keys(DEFAULT_LISTS).forEach(function (type) {
+      DEFAULT_LISTS[type].forEach(function (v) { appendObj_('Lists', { Type: type, Value: v, Outlet_ID: '', Active: 'TRUE' }); });
+    });
+  }
+  if (readAll_('Settings').length === 0) {
+    appendObj_('Settings', { Key: 'Notification_Email', Value: Session.getEffectiveUser().getEmail() });
+    appendObj_('Settings', { Key: 'Company_Name', Value: '' });
+  }
+
+  var seeded = seedOutlets_(FIRST_RUN_OUTLETS);
+  installReportTrigger_();
+
+  var admins = readAll_('Users').filter(function (u) { return u.Role === 'ADMIN'; });
+  var msg = 'Setup complete.\nDatabase: ' + db.getUrl() +
+            '\nPhotos folder: https://drive.google.com/drive/folders/' + props.getProperty('PHOTO_FOLDER_ID');
+  if (admins.length === 0) {
+    var tempPass = randomString_(10);
+    createUser_({ Name: 'Owner', Username: 'admin', Role: 'ADMIN', Outlet_IDs: 'ALL', password: tempPass });
+    msg += '\n\nFirst login →  username: admin   password: ' + tempPass +
+           '\nChange this password from the app (More → Change password) after you log in.';
+  } else {
+    msg += '\nAdmin user already exists — no new password created.';
+  }
+  if (seeded.length) msg += '\n\nCreated: ' + seeded.join(', ');
+  log_('INFO', 'setup', '', 'Setup run', seeded.join(', '));
+  Logger.log(msg);
+  return msg;
+}
+
+function seedOutlets_(list) {
+  var created = [];
+  (list || []).forEach(function (s) {
+    var code = String(s.code).toUpperCase();
+    var outlet = readAll_('Outlets').filter(function (o) { return String(o.Outlet_Code) === code; })[0];
+    var outletId = outlet ? String(outlet.Outlet_ID) : 'OUT-' + randomString_(6).toUpperCase();
+    if (!outlet) {
+      appendObj_('Outlets', { Outlet_ID: outletId, Outlet_Code: code, Outlet_Name: s.name, Area: s.area || '',
+                              Opening_Imprest: 0, Active: 'TRUE', Created_At: nowStamp_() });
+      created.push('outlet ' + s.name);
+    }
+    if (s.username) {
+      var uname = String(s.username).toLowerCase();
+      var exists = readAll_('Users').filter(function (u) { return String(u.Username).toLowerCase() === uname; })[0];
+      if (!exists) {
+        createUser_({ Name: s.name, Username: uname, Role: 'STAFF', Outlet_IDs: outletId, password: String(s.password) });
+        created.push('user ' + uname);
+      }
+    }
+  });
+  return created;
+}
+
+/** Forgot the admin password? Run this from the editor; it prints a new one. */
+function resetAdminPassword() {
+  var users = readAll_('Users');
+  var admin = users.filter(function (u) { return u.Username === 'admin'; })[0];
+  if (!admin) throw new Error('No user named "admin". Run setup() first.');
+  var tempPass = randomString_(10);
+  var salt = randomString_(16);
+  updateRow_('Users', admin._row, { Pass_Hash: hashPassword_(tempPass, salt), Salt: salt, Active: 'TRUE' });
+  CacheService.getScriptCache().remove('fails_admin');
+  Logger.log('New password for "admin": ' + tempPass);
+}
+
+function isConfigured_() {
+  var p = PropertiesService.getScriptProperties();
+  return !!(p.getProperty('DB_ID') && p.getProperty('PHOTO_FOLDER_ID') && p.getProperty('TOKEN_SECRET'));
+}
+
+function ensureSheet_(db, name) {
+  var headers = SCHEMA[name];
+  var sh = db.getSheetByName(name) || db.insertSheet(name);
+  var lastCol = sh.getLastColumn();
+  var existing = lastCol > 0 ? sh.getRange(1, 1, 1, lastCol).getValues()[0].map(String) : [];
+  if (existing.filter(String).length === 0) {
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  } else {
+    // Add any column a newer version of this script expects, at the end. Never reorder or delete.
+    var missing = headers.filter(function (h) { return existing.indexOf(h) === -1; });
+    if (missing.length) sh.getRange(1, existing.length + 1, 1, missing.length).setValues([missing]).setFontWeight('bold');
+  }
+  var all = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String);
+  all.forEach(function (h, i) {
+    if (TEXT_COLUMNS.indexOf(h) !== -1) sh.getRange(2, i + 1, sh.getMaxRows() - 1, 1).setNumberFormat('@');
+  });
+  return sh;
+}
+
+// ───────────────────────── tiny table layer ─────────────────────────
+
+var DB_CACHE_ = null;
+function db_() {
+  if (!DB_CACHE_) DB_CACHE_ = SpreadsheetApp.openById(PropertiesService.getScriptProperties().getProperty('DB_ID'));
+  return DB_CACHE_;
+}
+
+function sheet_(name) {
+  var sh = db_().getSheetByName(name);
+  if (!sh) throw new Error('Sheet "' + name + '" is missing. Run setup() again.');
+  return sh;
+}
+
+function headers_(sh) {
+  return sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String);
+}
+
+/** All rows as objects. Each object gets _row = its sheet row number. */
+function readAll_(name) {
+  var sh = sheet_(name);
+  var last = sh.getLastRow();
+  if (last < 2) return [];
+  var h = headers_(sh);
+  var values = sh.getRange(2, 1, last - 1, h.length).getValues();
+  var out = [];
+  for (var i = 0; i < values.length; i++) {
+    var o = { _row: i + 2 };
+    for (var j = 0; j < h.length; j++) o[h[j]] = values[i][j] instanceof Date ? fmtDate_(values[i][j]) : values[i][j];
+    out.push(o);
+  }
+  return out;
+}
+
+function appendObj_(name, obj) {
+  var sh = sheet_(name);
+  var h = headers_(sh);
+  sh.appendRow(h.map(function (k) { return obj[k] === undefined || obj[k] === null ? '' : obj[k]; }));
+}
+
+function updateRow_(name, row, patch) {
+  var sh = sheet_(name);
+  var h = headers_(sh);
+  var range = sh.getRange(row, 1, 1, h.length);
+  var cur = range.getValues()[0];
+  h.forEach(function (k, i) { if (patch[k] !== undefined) cur[i] = patch[k]; });
+  range.setValues([cur]);
+}
+
+/** Returns the existing record for this Client_ID, or null. */
+function findByClientId_(name, clientId) {
+  var sh = sheet_(name);
+  var last = sh.getLastRow();
+  if (last < 2) return null;
+  var h = headers_(sh);
+  var col = h.indexOf('Client_ID') + 1;
+  var ids = sh.getRange(2, col, last - 1, 1).getValues();
+  for (var i = ids.length - 1; i >= 0; i--) {
+    if (String(ids[i][0]) === clientId) {
+      var row = sh.getRange(i + 2, 1, 1, h.length).getValues()[0];
+      var o = { _row: i + 2 };
+      h.forEach(function (k, j) { o[k] = row[j] instanceof Date ? fmtDate_(row[j]) : row[j]; });
+      return o;
+    }
+  }
+  return null;
+}
+
+// ───────────────────────── auth ─────────────────────────
+
+function login_(d) {
+  var username = String(d.username || '').trim().toLowerCase();
+  var password = String(d.password || '');
+  if (!username || !password) fail_('VALIDATION', 'Enter username and password.');
+
+  var cache = CacheService.getScriptCache();
+  var failKey = 'fails_' + username;
+  var fails = Number(cache.get(failKey) || 0);
+  if (fails >= MAX_LOGIN_FAILS) fail_('LOCKED', 'Too many wrong attempts. Try again in ' + LOCK_MINUTES + ' minutes.');
+
+  var user = readAll_('Users').filter(function (u) { return String(u.Username).toLowerCase() === username; })[0];
+  if (!user || hashPassword_(password, String(user.Salt)) !== String(user.Pass_Hash)) {
+    cache.put(failKey, String(fails + 1), LOCK_MINUTES * 60);
+    log_('WARN', 'login', username, 'Wrong username or password', '');
+    fail_('VALIDATION', 'Wrong username or password.');
+  }
+  if (!isTrue_(user.Active)) fail_('VALIDATION', 'This user is disabled. Ask your admin.');
+  cache.remove(failKey);
+  updateRow_('Users', user._row, { Last_Login: nowStamp_() });
+  log_('INFO', 'login', user.Username, 'Logged in', '');
+  return { token: makeToken_(user.User_ID), bootstrap: bootstrap_({}, user) };
+}
+
+function authenticate_(token) {
+  if (!token) fail_('AUTH', 'Please log in.');
+  var parts = String(token).split('.');
+  if (parts.length !== 2) fail_('AUTH', 'Session invalid. Please log in again.');
+  var payload = Utilities.newBlob(Utilities.base64DecodeWebSafe(parts[0])).getDataAsString();
+  if (sign_(payload) !== parts[1]) fail_('AUTH', 'Session invalid. Please log in again.');
+  var bits = payload.split('|');
+  if (Number(bits[1]) < Date.now()) fail_('AUTH', 'Session expired. Please log in again.');
+  var user = readAll_('Users').filter(function (u) { return String(u.User_ID) === bits[0]; })[0];
+  if (!user || !isTrue_(user.Active)) fail_('AUTH', 'User disabled. Please contact your admin.');
+  // A password change invalidates sessions issued before it.
+  if (bits[2] && bits[2] !== String(user.Salt).slice(0, 6)) fail_('AUTH', 'Password changed. Please log in again.');
+  return user;
+}
+
+function makeToken_(userId) {
+  var user = readAll_('Users').filter(function (u) { return String(u.User_ID) === String(userId); })[0];
+  var payload = userId + '|' + (Date.now() + TOKEN_DAYS * 86400000) + '|' + String(user.Salt).slice(0, 6);
+  return Utilities.base64EncodeWebSafe(payload) + '.' + sign_(payload);
+}
+
+function sign_(payload) {
+  var secret = PropertiesService.getScriptProperties().getProperty('TOKEN_SECRET');
+  return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(payload, secret));
+}
+
+function hashPassword_(password, salt) {
+  var pepper = PropertiesService.getScriptProperties().getProperty('PEPPER');
+  var digest = Utilities.computeHmacSha256Signature(salt + ':' + password, pepper);
+  for (var i = 1; i < HASH_ROUNDS; i++) {
+    digest = Utilities.computeHmacSignature(Utilities.MacAlgorithm.HMAC_SHA_256, digest,
+      Utilities.newBlob(pepper).getBytes());
+  }
+  return Utilities.base64Encode(digest);
+}
+
+function changePassword_(d, user) {
+  if (hashPassword_(String(d.oldPassword || ''), String(user.Salt)) !== String(user.Pass_Hash)) {
+    fail_('VALIDATION', 'Current password is wrong.');
+  }
+  checkPasswordRules_(d.newPassword);
+  var salt = randomString_(16);
+  updateRow_('Users', user._row, { Pass_Hash: hashPassword_(String(d.newPassword), salt), Salt: salt });
+  log_('INFO', 'changePassword', user.Username, 'Password changed', '');
+  return { token: makeToken_(user.User_ID) };
+}
+
+function checkPasswordRules_(p) {
+  if (!p || String(p).length < 4) fail_('VALIDATION', 'Password must be at least 4 characters.');
+}
+
+// ───────────────────────── bootstrap / access ─────────────────────────
+
+/** Everything the phone needs to work offline: who I am, my outlets, dropdown lists. */
+function bootstrap_(d, user) {
+  var outlets = readAll_('Outlets').filter(function (o) { return isTrue_(o.Active) || user.Role === 'ADMIN'; })
+    .filter(function (o) { return canAccessOutlet_(user, o.Outlet_ID); })
+    .map(function (o) {
+      return { id: String(o.Outlet_ID), code: String(o.Outlet_Code), name: String(o.Outlet_Name),
+               area: String(o.Area), openingImprest: Number(o.Opening_Imprest) || 0, active: isTrue_(o.Active) };
+    });
+  var lists = { VENDOR: [], CATEGORY: [], PAYMENT_MODE: [] };
+  readAll_('Lists').forEach(function (l) {
+    if (!lists[l.Type]) return;
+    if (!isTrue_(l.Active) && user.Role !== 'ADMIN') return;
+    if (l.Outlet_ID && !canAccessOutlet_(user, l.Outlet_ID)) return;
+    lists[l.Type].push({ value: String(l.Value), outletId: String(l.Outlet_ID || ''), active: isTrue_(l.Active) });
+  });
+  var settings = {};
+  if (user.Role === 'ADMIN') readAll_('Settings').forEach(function (s) { settings[s.Key] = String(s.Value); });
+  return {
+    user: { id: String(user.User_ID), name: String(user.Name), username: String(user.Username), role: String(user.Role),
+            email: String(user.Email || ''), reportFrequency: String(user.Report_Frequency || 'OFF') },
+    outlets: outlets,
+    lists: lists,
+    settings: settings,
+    serverTime: nowStamp_()
+  };
+}
+
+function canAccessOutlet_(user, outletId) {
+  if (user.Role === 'ADMIN') return true;
+  var ids = String(user.Outlet_IDs || '').split(',').map(function (s) { return s.trim(); });
+  return ids.indexOf('ALL') !== -1 || ids.indexOf(String(outletId)) !== -1;
+}
+
+function requireOutlet_(user, outletId) {
+  var outlet = readAll_('Outlets').filter(function (o) { return String(o.Outlet_ID) === String(outletId); })[0];
+  if (!outlet) fail_('VALIDATION', 'Outlet not found. Refresh the app and pick an outlet.');
+  if (!canAccessOutlet_(user, outletId)) fail_('FORBIDDEN', 'You do not have access to outlet ' + outlet.Outlet_Name + '.');
+  if (!isTrue_(outlet.Active)) fail_('VALIDATION', 'Outlet ' + outlet.Outlet_Name + ' is closed in the system.');
+  return outlet;
+}
+
+// ───────────────────────── submissions ─────────────────────────
+
+function submitVoucher_(d, user) {
+  return saveRecord_('Vouchers', 'VCH', d, user, function (outlet) {
+    var amount = requireAmount_(d.amount);
+    if (!d.vendor) fail_('VALIDATION', 'Vendor is required.');
+    if (!d.category) fail_('VALIDATION', 'Category is required.');
+    if (!d.photos || !d.photos.voucher) fail_('VALIDATION', 'Voucher photo is required.');
+    return {
+      Date: requireDate_(d.date), Vendor_Name: clean_(d.vendor), Category: clean_(d.category),
+      Description: clean_(d.description), Amount_INR: amount, Bill_Ref_No: clean_(d.billRef),
+      Payment_Mode: clean_(d.paymentMode) || 'Imprest Cash', Status: 'SUBMITTED'
+    };
+  }, { voucher: 'Voucher_Photo_URL', bill: 'Bill_Photo_URL' });
+}
+
+function submitDueBill_(d, user) {
+  return saveRecord_('Due_Bills', 'DUE', d, user, function () {
+    if (!d.vendor) fail_('VALIDATION', 'Vendor is required.');
+    return {
+      Date: requireDate_(d.date), Vendor_Name: clean_(d.vendor), Amount_INR: requireAmount_(d.amount),
+      Bill_No: clean_(d.billNo), Note: clean_(d.note), Status: 'DUE'
+    };
+  }, { bill: 'Bill_Photo_URL' });
+}
+
+function submitDailyCash_(d, user) {
+  return saveRecord_('Daily_Cash', 'DC', d, user, function (outlet) {
+    var date = requireDate_(d.date);
+    var dup = readAll_('Daily_Cash').filter(function (r) {
+      return String(r.Outlet_ID) === String(outlet.Outlet_ID) && String(r.Date) === date;
+    })[0];
+    if (dup) fail_('VALIDATION', 'Daily cash for ' + date + ' is already saved for this outlet (' + dup.Entry_ID + ').');
+    return {
+      Date: date, Cash_Added_For_Banking: requireNumber_(d.cashAdded, 'Cash added for banking'),
+      Cash_Collected: requireNumber_(d.cashCollected, 'Cash collected'),
+      Deposit: requireNumber_(d.deposit, 'Deposit'), Remarks: clean_(d.remarks)
+    };
+  }, {});
+}
+
+/**
+ * Shared save path for every record type.
+ *   1. Same Client_ID already saved → return it (retry after a dropped connection).
+ *   2. Validate, save photos to Drive (slow; done outside the lock).
+ *   3. Under the lock: check Client_ID again, make the ID, append the row.
+ */
+function saveRecord_(sheetName, prefix, d, user, buildFields, photoColumns) {
+  var clientId = String(d.clientId || '');
+  if (!/^[A-Za-z0-9-]{8,64}$/.test(clientId)) fail_('VALIDATION', 'Missing record ID from the app. Update the app.');
+  var idCol = SCHEMA[sheetName][0];
+
+  var existing = findByClientId_(sheetName, clientId);
+  if (existing) return { id: existing[idCol], duplicate: true, record: publicRecord_(existing) };
+
+  var outlet = requireOutlet_(user, d.outletId);
+  var fields = buildFields(outlet);
+
+  var photos = d.photos || {};
+  var savedFiles = [];
+  var urls = {};
+  try {
+    Object.keys(photoColumns).forEach(function (kind) {
+      if (!photos[kind]) return;
+      var file = savePhoto_(photos[kind], outlet, fields.Date, prefix + '_' + kind + '_' + clientId.slice(0, 8));
+      savedFiles.push(file);
+      urls[photoColumns[kind]] = file.getUrl();
+    });
+  } catch (photoErr) {
+    savedFiles.forEach(function (f) { f.setTrashed(true); });
+    throw photoErr;
+  }
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var again = findByClientId_(sheetName, clientId);
+    if (again) {
+      savedFiles.forEach(function (f) { f.setTrashed(true); });
+      return { id: again[idCol], duplicate: true, record: publicRecord_(again) };
+    }
+    var id = nextId_(prefix, outlet.Outlet_Code, fields.Date);
+    var row = {};
+    Object.keys(fields).forEach(function (k) { row[k] = fields[k]; });
+    Object.keys(urls).forEach(function (k) { row[k] = urls[k]; });
+    row[idCol] = id;
+    row.Client_ID = clientId;
+    row.Outlet_ID = String(outlet.Outlet_ID);
+    row.Outlet_Name = String(outlet.Outlet_Name);
+    row.Submitted_By = String(user.Name) + ' (' + user.Username + ')';
+    row.Created_On_Device = clean_(d.createdAt);
+    row.Synced_At = nowStamp_();
+    appendObj_(sheetName, row);
+    SpreadsheetApp.flush();
+    log_('INFO', sheetName, user.Username, 'Saved ' + id, '');
+    return { id: id, duplicate: false, record: publicRecord_(row) };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Per outlet, per month running number: VCH-VJN-202612-001 */
+function nextId_(prefix, outletCode, date) {
+  var ym = String(date).slice(0, 7).replace('-', '');
+  var key = 'seq_' + prefix + '_' + outletCode + '_' + ym;
+  var props = PropertiesService.getScriptProperties();
+  var n = Number(props.getProperty(key) || 0) + 1;
+  props.setProperty(key, String(n));
+  return prefix + '-' + outletCode + '-' + ym + '-' + ('00' + n).slice(-3);
+}
+
+function savePhoto_(photo, outlet, date, baseName) {
+  if (!photo.data) fail_('VALIDATION', 'Photo is empty. Take the photo again.');
+  var mime = String(photo.mime || 'image/jpeg');
+  if (!/^image\/(jpeg|png|webp)$/.test(mime)) fail_('VALIDATION', 'Photo must be JPG, PNG or WEBP.');
+  var bytes = Utilities.base64Decode(photo.data);
+  if (bytes.length > MAX_PHOTO_BYTES) fail_('VALIDATION', 'Photo is too large (max 8 MB).');
+  var folder = subFolder_(subFolder_(rootPhotoFolder_(), outlet.Outlet_Code + ' — ' + outlet.Outlet_Name), String(date).slice(0, 7));
+  var ext = mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : '.jpg';
+  return folder.createFile(Utilities.newBlob(bytes, mime, baseName + ext));
+}
+
+function rootPhotoFolder_() {
+  return DriveApp.getFolderById(PropertiesService.getScriptProperties().getProperty('PHOTO_FOLDER_ID'));
+}
+
+function subFolder_(parent, name) {
+  var it = parent.getFoldersByName(name);
+  return it.hasNext() ? it.next() : parent.createFolder(name);
+}
+
+function publicRecord_(r) {
+  var o = {};
+  Object.keys(r).forEach(function (k) { if (k !== '_row') o[k] = r[k] instanceof Date ? fmtDate_(r[k]) : r[k]; });
+  return o;
+}
+
+// ───────────────────────── history ─────────────────────────
+
+function history_(d, user) {
+  requireOutletForRead_(user, d.outletId);
+  var days = Math.min(Math.max(Number(d.days) || 45, 1), 370);
+  var since = fmtDate_(new Date(Date.now() - days * 86400000));
+  function pick(name) {
+    return readAll_(name).filter(function (r) {
+      return String(r.Outlet_ID) === String(d.outletId) && String(r.Date) >= since;
+    }).map(publicRecord_).reverse();
+  }
+  var dueAll = readAll_('Due_Bills').filter(function (r) {
+    return String(r.Outlet_ID) === String(d.outletId) && (r.Status === 'DUE' || String(r.Date) >= since);
+  }).map(publicRecord_).reverse();
+  return { since: since, vouchers: pick('Vouchers'), dueBills: dueAll, dailyCash: pick('Daily_Cash') };
+}
+
+function requireOutletForRead_(user, outletId) {
+  var outlet = readAll_('Outlets').filter(function (o) { return String(o.Outlet_ID) === String(outletId); })[0];
+  if (!outlet) fail_('VALIDATION', 'Outlet not found.');
+  if (!canAccessOutlet_(user, outletId)) fail_('FORBIDDEN', 'No access to this outlet.');
+  return outlet;
+}
+
+function markDuePaid_(d, user) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var bill = readAll_('Due_Bills').filter(function (b) { return String(b.Bill_ID) === String(d.billId); })[0];
+    if (!bill) fail_('VALIDATION', 'Bill not found.');
+    if (!canAccessOutlet_(user, bill.Outlet_ID)) fail_('FORBIDDEN', 'No access to this outlet.');
+    if (bill.Status === 'PAID') return { id: bill.Bill_ID, alreadyPaid: true };
+    updateRow_('Due_Bills', bill._row, { Status: 'PAID', Paid_On: requireDate_(d.paidOn || fmtDate_(new Date())), Paid_By: user.Username });
+    log_('INFO', 'markDuePaid', user.Username, 'Paid ' + bill.Bill_ID, '');
+    return { id: bill.Bill_ID, alreadyPaid: false };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ───────────────────────── admin ─────────────────────────
+
+var LIST_TYPES = ['VENDOR', 'CATEGORY', 'PAYMENT_MODE'];
+
+/** Managers and admins can add a vendor on the spot from the entry form. */
+function addListValue_(d, user) {
+  var type = String(d.type || '');
+  if (LIST_TYPES.indexOf(type) === -1) fail_('VALIDATION', 'Unknown list.');
+  if (type !== 'VENDOR' && user.Role !== 'ADMIN') fail_('FORBIDDEN', 'Only admin can change this list.');
+  var value = clean_(d.value);
+  if (!value) fail_('VALIDATION', 'Enter a name.');
+  var outletId = clean_(d.outletId);
+  if (outletId && !canAccessOutlet_(user, outletId)) fail_('FORBIDDEN', 'No access to this outlet.');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var exists = readAll_('Lists').filter(function (l) {
+      return l.Type === type && String(l.Value).toLowerCase() === value.toLowerCase() && String(l.Outlet_ID || '') === outletId;
+    })[0];
+    if (exists) {
+      if (!isTrue_(exists.Active)) updateRow_('Lists', exists._row, { Active: 'TRUE' });
+    } else {
+      appendObj_('Lists', { Type: type, Value: value, Outlet_ID: outletId, Active: 'TRUE' });
+    }
+  } finally {
+    lock.releaseLock();
+  }
+  return bootstrap_({}, user).lists;
+}
+
+/** Admin: set Active on/off for a list value. */
+function saveList_(d, user) {
+  var type = String(d.type || '');
+  if (LIST_TYPES.indexOf(type) === -1) fail_('VALIDATION', 'Unknown list.');
+  var row = readAll_('Lists').filter(function (l) {
+    return l.Type === type && String(l.Value) === String(d.value) && String(l.Outlet_ID || '') === String(d.outletId || '');
+  })[0];
+  if (!row) fail_('VALIDATION', 'Value not found.');
+  updateRow_('Lists', row._row, { Active: d.active ? 'TRUE' : 'FALSE' });
+  return bootstrap_({}, user).lists;
+}
+
+function saveOutlet_(d, user) {
+  var name = clean_(d.name);
+  var code = clean_(d.code).toUpperCase();
+  if (!name) fail_('VALIDATION', 'Outlet name is required.');
+  if (!/^[A-Z0-9]{2,6}$/.test(code)) fail_('VALIDATION', 'Outlet code must be 2–6 letters/numbers, e.g. VJN.');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var all = readAll_('Outlets');
+    var clash = all.filter(function (o) { return String(o.Outlet_Code) === code && String(o.Outlet_ID) !== String(d.id || ''); })[0];
+    if (clash) fail_('VALIDATION', 'Code ' + code + ' is already used by ' + clash.Outlet_Name + '.');
+    var fields = { Outlet_Code: code, Outlet_Name: name, Area: clean_(d.area),
+                   Opening_Imprest: Number(d.openingImprest) || 0, Active: d.active === false ? 'FALSE' : 'TRUE' };
+    if (d.id) {
+      var cur = all.filter(function (o) { return String(o.Outlet_ID) === String(d.id); })[0];
+      if (!cur) fail_('VALIDATION', 'Outlet not found.');
+      updateRow_('Outlets', cur._row, fields);
+    } else {
+      fields.Outlet_ID = 'OUT-' + randomString_(6).toUpperCase();
+      fields.Created_At = nowStamp_();
+      appendObj_('Outlets', fields);
+    }
+  } finally {
+    lock.releaseLock();
+  }
+  log_('INFO', 'saveOutlet', user.Username, (d.id ? 'Updated ' : 'Created ') + code, '');
+  return bootstrap_({}, user);
+}
+
+function listUsers_() {
+  return readAll_('Users').map(function (u) {
+    return { id: String(u.User_ID), name: String(u.Name), username: String(u.Username), role: String(u.Role),
+             outletIds: String(u.Outlet_IDs || ''), active: isTrue_(u.Active), lastLogin: String(u.Last_Login || ''),
+             email: String(u.Email || ''), reportFrequency: String(u.Report_Frequency || 'OFF') };
+  });
+}
+
+function saveUser_(d, user) {
+  var role = String(d.role || '');
+  if (ROLES.indexOf(role) === -1) fail_('VALIDATION', 'Pick a role.');
+  var username = clean_(d.username).toLowerCase();
+  if (!/^[a-z0-9._-]{3,30}$/.test(username)) fail_('VALIDATION', 'Username: 3–30 letters, numbers, dot, dash or underscore.');
+  if (!clean_(d.name)) fail_('VALIDATION', 'Name is required.');
+  var outletIds = role === 'ADMIN' ? 'ALL' : (d.outletIds || []).join(',');
+  if (role !== 'ADMIN' && !outletIds) fail_('VALIDATION', 'Give this user at least one outlet.');
+  var email = checkEmail_(d.email);
+  var freq = checkFrequency_(d.reportFrequency);
+
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var all = readAll_('Users');
+    var clash = all.filter(function (u) { return String(u.Username).toLowerCase() === username && String(u.User_ID) !== String(d.id || ''); })[0];
+    if (clash) fail_('VALIDATION', 'Username "' + username + '" is taken.');
+    if (d.id) {
+      var cur = all.filter(function (u) { return String(u.User_ID) === String(d.id); })[0];
+      if (!cur) fail_('VALIDATION', 'User not found.');
+      if (String(cur.User_ID) === String(user.User_ID) && (role !== 'ADMIN' || d.active === false)) {
+        fail_('VALIDATION', 'You cannot remove your own admin access.');
+      }
+      var patch = { Name: clean_(d.name), Username: username, Role: role, Outlet_IDs: outletIds,
+                    Active: d.active === false ? 'FALSE' : 'TRUE', Email: email, Report_Frequency: freq };
+      if (d.password) {
+        checkPasswordRules_(d.password);
+        patch.Salt = randomString_(16);
+        patch.Pass_Hash = hashPassword_(String(d.password), patch.Salt);
+      }
+      updateRow_('Users', cur._row, patch);
+    } else {
+      checkPasswordRules_(d.password);
+      createUser_({ Name: clean_(d.name), Username: username, Role: role, Outlet_IDs: outletIds, password: String(d.password),
+                    Email: email, Report_Frequency: freq });
+    }
+  } finally {
+    lock.releaseLock();
+  }
+  log_('INFO', 'saveUser', user.Username, (d.id ? 'Updated ' : 'Created ') + username, '');
+  return listUsers_();
+}
+
+function createUser_(u) {
+  var salt = randomString_(16);
+  appendObj_('Users', {
+    User_ID: 'USR-' + randomString_(8).toUpperCase(), Name: u.Name, Username: u.Username,
+    Pass_Hash: hashPassword_(u.password, salt), Salt: salt, Role: u.Role, Outlet_IDs: u.Outlet_IDs,
+    Active: 'TRUE', Created_At: nowStamp_(), Last_Login: '',
+    Email: u.Email || '', Report_Frequency: u.Report_Frequency || 'OFF', Last_Report_Sent: ''
+  });
+}
+
+function saveSettings_(d, user) {
+  var allowed = ['Notification_Email', 'Company_Name'];
+  var rows = readAll_('Settings');
+  Object.keys(d || {}).forEach(function (k) {
+    if (allowed.indexOf(k) === -1) return;
+    var row = rows.filter(function (r) { return r.Key === k; })[0];
+    if (row) updateRow_('Settings', row._row, { Value: clean_(d[k]) });
+    else appendObj_('Settings', { Key: k, Value: clean_(d[k]) });
+  });
+  return bootstrap_({}, user).settings;
+}
+
+function deleteUser_(d, user) {
+  if (String(d.id) === String(user.User_ID)) fail_('VALIDATION', 'You cannot delete yourself.');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var all = readAll_('Users');
+    var target = all.filter(function (u) { return String(u.User_ID) === String(d.id); })[0];
+    if (!target) fail_('VALIDATION', 'User not found.');
+    var otherAdmins = all.filter(function (u) { return u.Role === 'ADMIN' && isTrue_(u.Active) && String(u.User_ID) !== String(d.id); });
+    if (target.Role === 'ADMIN' && otherAdmins.length === 0) fail_('VALIDATION', 'Cannot delete the last admin.');
+    sheet_('Users').deleteRow(target._row);
+    log_('INFO', 'deleteUser', user.Username, 'Deleted user ' + target.Username, '');
+  } finally {
+    lock.releaseLock();
+  }
+  return listUsers_();
+}
+
+/** Deletes an outlet only if nothing was ever saved for it; otherwise asks to switch it off instead. */
+function deleteOutlet_(d, user) {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var outlet = readAll_('Outlets').filter(function (o) { return String(o.Outlet_ID) === String(d.id); })[0];
+    if (!outlet) fail_('VALIDATION', 'Outlet not found.');
+    var used = ['Vouchers', 'Due_Bills', 'Daily_Cash'].some(function (n) {
+      return readAll_(n).some(function (r) { return String(r.Outlet_ID) === String(d.id); });
+    });
+    if (used) fail_('VALIDATION', outlet.Outlet_Name + ' has saved entries, so it cannot be deleted. Untick "Active" to close it instead — its history stays.');
+    sheet_('Outlets').deleteRow(outlet._row);
+    // Remove the outlet from every user's access list.
+    readAll_('Users').forEach(function (u) {
+      var ids = String(u.Outlet_IDs || '').split(',').filter(function (x) { return x && x !== String(d.id); });
+      if (ids.join(',') !== String(u.Outlet_IDs || '')) updateRow_('Users', u._row, { Outlet_IDs: ids.join(',') });
+    });
+    log_('INFO', 'deleteOutlet', user.Username, 'Deleted outlet ' + outlet.Outlet_Code, '');
+  } finally {
+    lock.releaseLock();
+  }
+  return bootstrap_({}, user);
+}
+
+// ───────────────────────── email reports ─────────────────────────
+
+/** Any user can set their own email and how often they want the report. */
+function saveMyReports_(d, user) {
+  updateRow_('Users', user._row, { Email: checkEmail_(d.email), Report_Frequency: checkFrequency_(d.reportFrequency) });
+  var fresh = readAll_('Users').filter(function (u) { return String(u.User_ID) === String(user.User_ID); })[0];
+  return bootstrap_({}, fresh).user;
+}
+
+function checkEmail_(v) {
+  var e = clean_(v).toLowerCase();
+  if (e && !/^[^\s@,;]+@[^\s@,;]+\.[^\s@,;]+$/.test(e)) fail_('VALIDATION', 'Email address looks wrong.');
+  return e;
+}
+
+function checkFrequency_(v) {
+  var f = clean_(v || 'OFF').toUpperCase();
+  if (FREQUENCIES.indexOf(f) === -1) fail_('VALIDATION', 'Pick a report frequency.');
+  return f;
+}
+
+function installReportTrigger_() {
+  var exists = ScriptApp.getProjectTriggers().some(function (t) { return t.getHandlerFunction() === 'sendScheduledReports'; });
+  if (!exists) ScriptApp.newTrigger('sendScheduledReports').timeBased().everyDays(1).atHour(REPORT_HOUR).inTimezone(TZ).create();
+}
+
+/** Runs every morning (trigger made by setup). Sends each user the report they asked for. */
+function sendScheduledReports() {
+  var now = new Date();
+  var dow = Utilities.formatDate(now, TZ, 'u');   // 1 = Monday
+  var dom = Utilities.formatDate(now, TZ, 'd');
+  var todayStr = fmtDate_(now);
+  var sent = [], failed = [];
+  readAll_('Users').forEach(function (u) {
+    var f = String(u.Report_Frequency || 'OFF');
+    if (!u.Email || !isTrue_(u.Active) || f === 'OFF') return;
+    if (f === 'WEEKLY' && dow !== '1') return;
+    if (f === 'MONTHLY' && dom !== '1') return;
+    if (String(u.Last_Report_Sent).slice(0, 10) === todayStr) return;   // never twice a day
+    try {
+      sendReportTo_(u, f);
+      updateRow_('Users', u._row, { Last_Report_Sent: nowStamp_() });
+      sent.push(u.Username);
+    } catch (e) {
+      failed.push(u.Username + ': ' + e.message);
+    }
+  });
+  log_(failed.length ? 'ERROR' : 'INFO', 'reports', '', 'Reports sent: ' + sent.length + ', failed: ' + failed.length, failed.join('\n'));
+  if (failed.length) notifyOwner_('reports', failed.length + ' report emails failed', failed.join('\n'));
+}
+
+/** "Send me a test report now" button in the app. */
+function sendTestReport_(d, user) {
+  if (!user.Email) fail_('VALIDATION', 'Save your email address first.');
+  var f = String(user.Report_Frequency || 'OFF');
+  sendReportTo_(user, f === 'OFF' ? 'WEEKLY' : f);
+  return { sentTo: String(user.Email) };
+}
+
+function reportPeriod_(freq) {
+  var end = new Date(Date.now() - 86400000);                       // yesterday
+  var days = freq === 'DAILY' ? 1 : freq === 'WEEKLY' ? 7 : 0;
+  var start;
+  if (freq === 'MONTHLY') {
+    var y = Number(Utilities.formatDate(end, TZ, 'yyyy')), m = Number(Utilities.formatDate(end, TZ, 'M'));
+    start = y + '-' + ('0' + m).slice(-2) + '-01';                   // the month that just ended
+  } else {
+    start = fmtDate_(new Date(end.getTime() - (days - 1) * 86400000));
+  }
+  return { from: start, to: fmtDate_(end) };
+}
+
+function sendReportTo_(u, freq) {
+  var period = reportPeriod_(freq);
+  var outlets = readAll_('Outlets').filter(function (o) { return canAccessOutlet_(u, o.Outlet_ID) && isTrue_(o.Active); });
+  var vouchers = readAll_('Vouchers'), dues = readAll_('Due_Bills'), cash = readAll_('Daily_Cash');
+  function inPeriod(r) { return String(r.Date) >= period.from && String(r.Date) <= period.to; }
+  function money(n) { return '₹' + Number(n || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 }); }
+  function td(v, right) { return '<td style="padding:6px 10px;border-bottom:1px solid #e2e8f0;' + (right ? 'text-align:right' : '') + '">' + v + '</td>'; }
+  var days = Math.round((new Date(period.to) - new Date(period.from)) / 86400000) + 1;
+
+  var grand = 0, rows = '', catTotals = {};
+  outlets.forEach(function (o) {
+    var id = String(o.Outlet_ID);
+    var v = vouchers.filter(function (r) { return String(r.Outlet_ID) === id && inPeriod(r); });
+    var total = v.reduce(function (s, r) { return s + Number(r.Amount_INR || 0); }, 0);
+    v.forEach(function (r) { catTotals[r.Category] = (catTotals[r.Category] || 0) + Number(r.Amount_INR || 0); });
+    var due = dues.filter(function (r) { return String(r.Outlet_ID) === id && r.Status === 'DUE'; });
+    var dueTotal = due.reduce(function (s, r) { return s + Number(r.Amount_INR || 0); }, 0);
+    var cashDays = cash.filter(function (r) { return String(r.Outlet_ID) === id && inPeriod(r); }).length;
+    grand += total;
+    rows += '<tr>' + td(o.Outlet_Name) + td(v.length, true) + td(money(total), true) + td(money(dueTotal) + ' (' + due.length + ')', true) +
+            td(cashDays + ' / ' + days, true) + '</tr>';
+  });
+  var cats = Object.keys(catTotals).sort(function (a, b) { return catTotals[b] - catTotals[a]; });
+  var catRows = cats.map(function (c) { return '<tr>' + td(c) + td(money(catTotals[c]), true) + '</tr>'; }).join('');
+  var label = { DAILY: 'Daily', WEEKLY: 'Weekly', MONTHLY: 'Monthly' }[freq];
+  var range = period.from === period.to ? period.from : period.from + ' to ' + period.to;
+  var th = function (t) { return '<th style="text-align:left;padding:6px 10px;background:#0f172a;color:#fff">' + t + '</th>'; };
+  var html = '<div style="font-family:Arial,sans-serif;color:#0f172a;max-width:680px">' +
+    '<h2 style="margin:0 0 4px">' + label + ' petty cash report</h2><p style="color:#64748b;margin:0 0 16px">' + range + ' · for ' + u.Name + '</p>' +
+    '<p style="font-size:18px"><b>Total petty expense: ' + money(grand) + '</b></p>' +
+    '<table style="border-collapse:collapse;width:100%;font-size:14px"><tr>' + th('Outlet') + th('Vouchers') + th('Amount') + th('Due now') + th('Daily cash days') + '</tr>' +
+    (rows || '<tr>' + td('No outlets') + '</tr>') + '</table>' +
+    (catRows ? '<h3 style="margin:20px 0 6px">By category</h3><table style="border-collapse:collapse;width:100%;font-size:14px">' + catRows + '</table>' : '') +
+    '<p style="color:#64748b;font-size:12px;margin-top:20px">' + APP_NAME + ' · change how often you get this in the app: More → Email reports.</p></div>';
+  MailApp.sendEmail({ to: String(u.Email), subject: APP_NAME + ' — ' + label + ' report ' + range, htmlBody: html,
+                      body: label + ' petty cash report ' + range + '. Total: ' + money(grand) + '. Open in an email app that shows HTML for the full table.' });
+}
+
+// ───────────────────────── logging & alerts ─────────────────────────
+
+function log_(level, action, user, message, details) {
+  try {
+    appendObj_('Logs', { Timestamp: nowStamp_(), Level: level, Action: action, User: user || '',
+                         Message: String(message).slice(0, 500), Details: String(details || '').slice(0, 2000) });
+  } catch (e) {
+    console.error('Could not write to Logs: ' + e);
+  }
+}
+
+/** Emails the owner on unexpected server errors, at most once per action per 30 minutes. */
+function notifyOwner_(action, message, detail) {
+  try {
+    var cache = CacheService.getScriptCache();
+    var key = 'mail_' + action;
+    if (cache.get(key)) return;
+    cache.put(key, '1', 1800);
+    var row = readAll_('Settings').filter(function (s) { return s.Key === 'Notification_Email'; })[0];
+    var to = row && String(row.Value);
+    if (!to) return;
+    MailApp.sendEmail(to, APP_NAME + ' — server error in ' + action,
+      message + '\n\n' + detail + '\n\nTime: ' + nowStamp_() + '\nSee the Logs tab of the database spreadsheet.');
+  } catch (e) {
+    console.error('Could not send alert: ' + e);
+  }
+}
+
+// ───────────────────────── helpers ─────────────────────────
+
+function clean_(v) { return v === undefined || v === null ? '' : String(v).trim().slice(0, 500); }
+
+function isTrue_(v) { return v === true || String(v).toUpperCase() === 'TRUE'; }
+
+function requireDate_(v) {
+  var s = clean_(v);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) fail_('VALIDATION', 'Date must look like 2026-12-31.');
+  var today = fmtDate_(new Date());
+  if (s > today) fail_('VALIDATION', 'Date cannot be in the future.');
+  return s;
+}
+
+function requireAmount_(v) {
+  var n = Number(v);
+  if (!isFinite(n) || n <= 0) fail_('VALIDATION', 'Amount must be more than 0.');
+  if (n > 1000000) fail_('VALIDATION', 'Amount looks too large. Check it.');
+  return Math.round(n * 100) / 100;
+}
+
+function requireNumber_(v, label) {
+  var n = Number(v === '' || v === undefined || v === null ? 0 : v);
+  if (!isFinite(n) || n < 0) fail_('VALIDATION', label + ' must be 0 or more.');
+  return Math.round(n * 100) / 100;
+}
+
+function fmtDate_(d) { return Utilities.formatDate(d, TZ, 'yyyy-MM-dd'); }
+
+function nowStamp_() { return Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH:mm:ss'); }
+
+function randomString_(len) {
+  var chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  var out = '';
+  while (out.length < len) {
+    var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, Utilities.getUuid() + Math.random());
+    for (var i = 0; i < bytes.length && out.length < len; i++) out += chars.charAt((bytes[i] + 256) % chars.length);
+  }
+  return out;
+}

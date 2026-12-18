@@ -1,0 +1,168 @@
+/*
+ * Minimal in-memory stand-in for the Google Apps Script services Code.gs uses,
+ * so the backend can be run and tested locally with Node. Not shipped.
+ */
+'use strict';
+const crypto = require('crypto');
+const fs = require('fs');
+const vm = require('vm');
+
+function makeSheet(name) {
+  const rows = [];
+  const sh = {
+    name, rows,
+    getName: () => name,
+    getLastRow: () => rows.length,
+    getLastColumn: () => rows.reduce((m, r) => Math.max(m, r.length), 0),
+    getMaxRows: () => 1000,
+    setFrozenRows() {},
+    appendRow(vals) { rows.push(vals.map((v) => v)); return sh; },
+    deleteRow(r) { rows.splice(r - 1, 1); },
+    getRange(r, c, nr, nc) {
+      nr = nr || 1; nc = nc || 1;
+      const rng = {
+        getValues() {
+          const out = [];
+          for (let i = 0; i < nr; i++) {
+            const row = rows[r - 1 + i] || [];
+            const o = [];
+            for (let j = 0; j < nc; j++) o.push(row[c - 1 + j] === undefined ? '' : row[c - 1 + j]);
+            out.push(o);
+          }
+          return out;
+        },
+        setValues(vals) {
+          for (let i = 0; i < nr; i++) {
+            while (rows.length < r + i) rows.push([]);
+            for (let j = 0; j < nc; j++) rows[r - 1 + i][c - 1 + j] = vals[i][j];
+          }
+          return rng;
+        },
+        setFontWeight() { return rng; },
+        setNumberFormat() { return rng; }
+      };
+      return rng;
+    }
+  };
+  return sh;
+}
+
+function makeSpreadsheet() {
+  const sheets = [makeSheet('Sheet1')];
+  const ss = {
+    getId: () => 'DB123',
+    getUrl: () => 'https://docs.google.com/spreadsheets/d/DB123',
+    getSheetByName: (n) => sheets.find((s) => s.name === n) || null,
+    insertSheet: (n) => { const s = makeSheet(n); sheets.push(s); return s; },
+    getSheets: () => sheets.slice(),
+    deleteSheet: (s) => sheets.splice(sheets.indexOf(s), 1),
+    sheets
+  };
+  return ss;
+}
+
+function createContext(opts) {
+  opts = opts || {};
+  const props = {};
+  const cache = {};
+  const files = [];
+  const mails = [];
+  const triggers = [];
+  let ss = null;
+
+  function folder(name, path) {
+    const kids = {};
+    return {
+      getId: () => 'F-' + path,
+      getFoldersByName(n) {
+        let done = !kids[n];
+        return { hasNext: () => !done, next: () => { done = true; return kids[n]; } };
+      },
+      createFolder(n) { kids[n] = folder(n, path + '/' + n); return kids[n]; },
+      createFile(blob) {
+        const f = { name: blob.name, path: path + '/' + blob.name, bytes: blob.bytes.length, trashed: false,
+          getUrl: () => 'https://drive.google.com/file/d/' + crypto.randomBytes(6).toString('hex') + '/view',
+          setTrashed(t) { f.trashed = t; } };
+        files.push(f);
+        return f;
+      }
+    };
+  }
+  const root = folder('root', 'Photos');
+
+  const toBytes = (v) => (typeof v === 'string' ? Array.from(Buffer.from(v, 'utf8')) : v);
+  const signed = (bytes) => Array.from(bytes).map((b) => (b > 127 ? b - 256 : b));
+
+  const ctx = {
+    console,
+    Logger: { log: (m) => { ctx.__log.push(String(m)); } },
+    __log: [],
+    PropertiesService: { getScriptProperties: () => ({
+      getProperty: (k) => (k in props ? props[k] : null),
+      setProperty: (k, v) => { props[k] = String(v); }
+    }) },
+    CacheService: { getScriptCache: () => ({
+      get: (k) => (k in cache ? cache[k] : null), put: (k, v) => { cache[k] = v; }, remove: (k) => { delete cache[k]; }
+    }) },
+    LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+    SpreadsheetApp: {
+      create: () => { ss = makeSpreadsheet(); return ss; },
+      openById: () => ss,
+      flush() {}
+    },
+    DriveApp: {
+      createFolder: () => root,
+      getFolderById: () => root
+    },
+    Session: { getEffectiveUser: () => ({ getEmail: () => 'owner@example.com' }) },
+    MailApp: { sendEmail: (a, b, c) => { mails.push(typeof a === 'object' ? a : { to: a, subject: b, body: c }); } },
+    ScriptApp: {
+      getProjectTriggers: () => triggers,
+      newTrigger: (fn) => {
+        const t = { getHandlerFunction: () => fn };
+        const b = { timeBased: () => b, everyDays: () => b, atHour: () => b, inTimezone: () => b, create: () => { triggers.push(t); return t; } };
+        return b;
+      }
+    },
+    ContentService: {
+      MimeType: { JSON: 'json' },
+      createTextOutput: (s) => ({ content: s, setMimeType() { return this; } })
+    },
+    Utilities: {
+      DigestAlgorithm: { SHA_256: 'sha256' },
+      MacAlgorithm: { HMAC_SHA_256: 'sha256' },
+      getUuid: () => crypto.randomUUID(),
+      computeDigest: (alg, v) => signed(crypto.createHash('sha256').update(Buffer.from(toBytes(v).map((b) => b & 255))).digest()),
+      computeHmacSha256Signature: (v, k) => signed(crypto.createHmac('sha256', Buffer.from(toBytes(k).map((b) => b & 255)))
+        .update(Buffer.from(toBytes(v).map((b) => b & 255))).digest()),
+      computeHmacSignature: (alg, v, k) => signed(crypto.createHmac('sha256', Buffer.from(toBytes(k).map((b) => b & 255)))
+        .update(Buffer.from(toBytes(v).map((b) => b & 255))).digest()),
+      base64Encode: (b) => Buffer.from(toBytes(b).map((x) => x & 255)).toString('base64'),
+      base64EncodeWebSafe: (b) => Buffer.from(toBytes(b).map((x) => x & 255)).toString('base64').replace(/\+/g, '-').replace(/\//g, '_'),
+      base64Decode: (s) => signed(Buffer.from(s, 'base64')),
+      base64DecodeWebSafe: (s) => signed(Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64')),
+      newBlob: (data, mime, name) => ({
+        bytes: toBytes(data), name,
+        getBytes: () => toBytes(data),
+        getDataAsString: () => Buffer.from(toBytes(data).map((x) => x & 255)).toString('utf8')
+      }),
+      formatDate: (d, tz, fmt) => {
+        const ist = new Date(d.getTime() + 330 * 60000);
+        const p = (n) => String(n).padStart(2, '0');
+        const map = { yyyy: ist.getUTCFullYear(), MM: p(ist.getUTCMonth() + 1), dd: p(ist.getUTCDate()), HH: p(ist.getUTCHours()),
+          mm: p(ist.getUTCMinutes()), ss: p(ist.getUTCSeconds()), M: ist.getUTCMonth() + 1, d: ist.getUTCDate(),
+          u: ((ist.getUTCDay() + 6) % 7) + 1 };
+        return fmt.replace(/yyyy|MM|dd|HH|mm|ss|M|d|u/g, (t) => String(map[t]));
+      }
+    }
+  };
+  vm.createContext(ctx);
+  let code = fs.readFileSync(opts.codePath, 'utf8');
+  if (opts.seed) code = code.replace('var FIRST_RUN_OUTLETS = [];', 'var FIRST_RUN_OUTLETS = ' + JSON.stringify(opts.seed) + ';');
+  vm.runInContext(code, ctx, { filename: 'Code.gs' });
+  ctx.__state = { props, files, mails, triggers, getSS: () => ss };
+  ctx.post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(body) } }).content);
+  return ctx;
+}
+
+module.exports = { createContext };

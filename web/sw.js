@@ -1,0 +1,45 @@
+/* Ops Mechanic CMS — service worker: offline app shell + background upload. */
+var VERSION = 'om-cms-v1';
+var SHELL = ['./', 'index.html', 'styles.css', 'config.js', 'js/core.js', 'js/app.js',
+  'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
+
+importScripts('config.js', 'js/core.js');
+
+self.addEventListener('install', function (e) {
+  e.waitUntil(caches.open(VERSION).then(function (c) { return c.addAll(SHELL); }).then(function () { return self.skipWaiting(); }));
+});
+
+self.addEventListener('activate', function (e) {
+  e.waitUntil(caches.keys().then(function (keys) {
+    return Promise.all(keys.filter(function (k) { return k !== VERSION; }).map(function (k) { return caches.delete(k); }));
+  }).then(function () { return self.clients.claim(); }));
+});
+
+// Same-origin GET: answer from cache instantly, refresh the cache in the background.
+self.addEventListener('fetch', function (e) {
+  var url = new URL(e.request.url);
+  if (e.request.method !== 'GET' || url.origin !== self.location.origin) return;
+  e.respondWith(caches.open(VERSION).then(function (cache) {
+    return cache.match(e.request, { ignoreSearch: true }).then(function (hit) {
+      var net = fetch(e.request).then(function (res) {
+        if (res.ok) cache.put(e.request, res.clone());
+        return res;
+      }).catch(function () { return hit || cache.match('./'); });
+      return hit || net;
+    });
+  }));
+});
+
+function syncAndTell() {
+  return OM.sync.run(false).then(function (summary) {
+    return self.clients.matchAll().then(function (clients) {
+      clients.forEach(function (c) { c.postMessage({ type: 'synced', summary: summary }); });
+      if (summary.offline) throw new Error('Still offline — browser will retry');
+    });
+  });
+}
+
+// Android/Chrome: finishes uploads even after the app is closed.
+self.addEventListener('sync', function (e) { if (e.tag === 'om-outbox') e.waitUntil(syncAndTell()); });
+self.addEventListener('periodicsync', function (e) { if (e.tag === 'om-outbox') e.waitUntil(syncAndTell()); });
+self.addEventListener('message', function (e) { if (e.data === 'sync') e.waitUntil(syncAndTell().catch(function () {})); });
