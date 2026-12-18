@@ -90,8 +90,10 @@ function createContext(opts) {
       },
       createFolder(n) { kids[n] = folder(n, path + '/' + n); return kids[n]; },
       createFile(blob) {
-        const f = { name: blob.name, path: path + '/' + blob.name, bytes: blob.bytes.length, trashed: false,
-          getUrl: () => 'https://drive.google.com/file/d/' + crypto.randomBytes(6).toString('hex') + '/view',
+        const fid = 'F' + crypto.randomBytes(8).toString('hex');
+        const f = { name: blob.name, path: path + '/' + blob.name, bytes: blob.bytes.length, trashed: false, id: fid, blob,
+          getBlob: () => blob,
+          getUrl: () => 'https://drive.google.com/file/d/' + fid + '/view',
           setTrashed(t) { f.trashed = t; } };
         files.push(f);
         return f;
@@ -122,7 +124,8 @@ function createContext(opts) {
     },
     DriveApp: {
       createFolder: () => root,
-      getFolderById: () => root
+      getFolderById: () => root,
+      getFileById: (id) => { const f = files.find((x) => x.id === id); if (!f) throw new Error('No file ' + id); return f; }
     },
     Session: { getEffectiveUser: () => ({ getEmail: () => 'owner@example.com' }) },
     MailApp: { sendEmail: (a, b, c) => { mails.push(typeof a === 'object' ? a : { to: a, subject: b, body: c }); } },
@@ -152,7 +155,10 @@ function createContext(opts) {
       base64Decode: (s) => signed(Buffer.from(s, 'base64')),
       base64DecodeWebSafe: (s) => signed(Buffer.from(s.replace(/-/g, '+').replace(/_/g, '/'), 'base64')),
       newBlob: (data, mime, name) => ({
-        bytes: toBytes(data), name,
+        bytes: toBytes(data), name, mime,
+        getContentType: () => mime,
+        getAs: (m) => { const b = ctx.Utilities.newBlob(data, m, name); b.html = typeof data === 'string' ? data : ''; return b; },
+        setName(n) { this.name = n; return this; },
         getBytes: () => toBytes(data),
         getDataAsString: () => Buffer.from(toBytes(data).map((x) => x & 255)).toString('utf8')
       }),

@@ -174,12 +174,89 @@
             Math.round(f.size / 1024) + ' KB · ready</div>';
           return;
         }
+        var before = box.innerHTML;
         box.innerHTML = '<div class="meta">Processing…</div>';
-        compress(f).then(function (p) {
+        editPhoto(f).then(function (p) {
+          if (!p) { box.innerHTML = before; return; }   // crop cancelled: keep what was there
           photos[key] = p;
           var u = URL.createObjectURL(p.blob);
           box.innerHTML = '<img src="' + u + '" alt=""><div class="meta">' + Math.round(p.blob.size / 1024) + ' KB · ready</div>';
         }, function (e) { box.innerHTML = '<div class="err">' + esc(e.message) + '</div>'; });
+      };
+    });
+  }
+
+  /** Photo → crop/rotate screen → small JPEG. Falls back to plain shrinking if the cropper can't run. */
+  function editPhoto(f) {
+    if (OM.crop) return OM.crop(f).catch(function () { return compress(f); });
+    return compress(f);
+  }
+
+  // ───────────── add a missing photo to a saved entry ─────────────
+
+  var KIND_LABEL = { voucher: 'voucher photo', bill: 'bill photo', slip: 'deposit slip', proof: 'proof' };
+
+  /** Button shown on a saved entry whose photo slot is empty. */
+  function addPhotoBtn(recordType, recordId, kind, outletId) {
+    var k = recordId + '|' + kind;
+    if (state.attaching && state.attaching[k]) return '<span class="pill blue">' + esc(KIND_LABEL[kind]) + ' uploading…</span> ';
+    return '<button type="button" class="btn sm light addph" data-rt="' + esc(recordType) + '" data-rid="' + esc(recordId) +
+      '" data-kind="' + esc(kind) + '" data-oid="' + esc(outletId || '') + '">📎 Add ' + esc(KIND_LABEL[kind]) + '</button> ';
+  }
+
+  function bindAddPhoto(scope, after) {
+    (scope || $app).querySelectorAll('.addph').forEach(function (b) {
+      b.onclick = function () { pickForAttach(b.dataset.rt, b.dataset.rid, b.dataset.kind, b.dataset.oid, after); };
+    });
+  }
+
+  function pickForAttach(recordType, recordId, kind, outletId, after) {
+    var ov = document.createElement('div');
+    ov.className = 'sheet';
+    ov.innerHTML = '<div class="sheet-card"><h2>Add ' + esc(KIND_LABEL[kind]) + '</h2><p class="muted">' + esc(recordId) + '</p>' +
+      '<div class="pick"><button type="button" class="btn accent" data-s="cam">📷 Camera</button>' +
+      '<button type="button" class="btn light" data-s="gal">🖼 Gallery</button>' +
+      '<button type="button" class="btn light" data-s="doc">📄 File / PDF</button></div>' +
+      '<button type="button" class="btn light" data-s="x">Cancel</button>' +
+      '<input type="file" hidden accept="image/*" capture="environment" data-i="cam">' +
+      '<input type="file" hidden accept="image/*" data-i="gal">' +
+      '<input type="file" hidden accept="image/*,application/pdf,.pdf" data-i="doc"><div class="err" id="sheetErr"></div></div>';
+    document.body.appendChild(ov);
+    function close() { ov.remove(); }
+    ov.addEventListener('click', function (e) {
+      if (e.target === ov) return close();
+      var b = e.target.closest('[data-s]');
+      if (!b) return;
+      if (b.dataset.s === 'x') return close();
+      ov.querySelector('[data-i="' + b.dataset.s + '"]').click();
+    });
+    ov.querySelectorAll('input[type=file]').forEach(function (inp) {
+      inp.onchange = function () {
+        var f = inp.files && inp.files[0];
+        if (!f) return;
+        var errEl = ov.querySelector('#sheetErr');
+        var ready;
+        if (isPdf(f)) {
+          if (f.size > MAX_PDF_BYTES) { errEl.textContent = 'PDF is too large (max 8 MB).'; return; }
+          ready = Promise.resolve({ blob: f, mime: 'application/pdf' });
+        } else {
+          ready = editPhoto(f);
+        }
+        ready.then(function (p) {
+          if (!p) return;
+          close();
+          var payload = { clientId: OM.uuid(), recordType: recordType, recordId: recordId, kind: kind, outletId: outletId,
+            date: today(), createdAt: nowIso(), label: KIND_LABEL[kind] + ' → ' + recordId };
+          var stored = {};
+          stored[kind] = { blob: p.blob, mime: p.mime };
+          return OM.sync.enqueue('attach', payload, stored).then(function () {
+            state.attaching = state.attaching || {};
+            state.attaching[recordId + '|' + kind] = true;
+            toast('Saved on phone ✓ Uploading…');
+            if (after) after();
+            return refreshCounts().then(function () { kickSync(false); });
+          });
+        }).catch(function (e) { errEl.textContent = e.message; });
       };
     });
   }
@@ -216,6 +293,15 @@
           // Balance changes once an entry reaches the server: refresh the open Imprest screen.
           if (s && s.sent && /^#\/imprest/.test(location.hash)) viewImprest();
           if (s && s.sent) refreshBoot().catch(function () {});   // pick up vendors added from other phones
+          if (s && s.sent && state.attaching) {
+            OM.db.all('outbox').then(function (items) {
+              var open = {};
+              items.forEach(function (i) { if (i.type === 'attach' && i.status !== 'done') open[i.payload.recordId + '|' + i.payload.kind] = true; });
+              state.attaching = open;
+              if (/^#\/history/.test(location.hash)) viewHistory();
+              if (/^#\/accounts/.test(location.hash) && acc) loadAccounts();
+            });
+          }
           return s;
         });
       });
@@ -319,6 +405,7 @@
         '<a class="big" href="#/new/reimburse"><span class="ic">🔁</span><b>Imprest received</b><span>Top-up / reimbursement</span></a>' +
         '<a class="big" href="#/imprest"><span class="ic">📒</span><b>Imprest</b><span>Balance & register</span></a>' +
         '<a class="big" href="#/history"><span class="ic">📊</span><b>History</b><span>Entries & due list</span></a>' +
+        '<a class="big" href="#/accounts"><span class="ic">🧾</span><b>Accounts</b><span>Vouchers & bills · export</span></a>' +
         '</div>' + installCard() +
         '<div class="card" style="margin-top:12px"><h2>Uploads</h2>' +
         '<div class="stat"><span>Status</span>' + syncLine + '</div>' +
@@ -470,7 +557,7 @@
 
   // ───────────── uploads (outbox) ─────────────
 
-  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash', reimburse: 'Imprest received' };
+  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash', reimburse: 'Imprest received', attach: 'Photo added' };
 
   function viewUploads() {
     OM.db.all('outbox').then(function (items) {
@@ -484,7 +571,7 @@
           : i.status === 'uploading' ? '<span class="pill blue">Uploading</span>'
           : '<span class="pill warn">Waiting</span>';
         var amt = p.amount ? inr(p.amount) : p.deposit !== undefined ? 'Dep ' + inr(p.deposit) : '';
-        return '<div class="item"><div class="main"><b>' + esc(TYPE_LABEL[i.type]) + (p.vendor ? ' · ' + esc(p.vendor) : '') + '</b>' +
+        return '<div class="item"><div class="main"><b>' + esc(TYPE_LABEL[i.type]) + (p.vendor ? ' · ' + esc(p.vendor) : '') + (p.label ? ' · ' + esc(p.label) : '') + '</b>' +
           '<div class="sub">' + esc(p.date) + ' · ' + pill + (i.serverId ? ' · ' + esc(i.serverId) : '') +
           (i.attempts && i.status !== 'done' ? ' · tried ' + i.attempts + '×' : '') + '</div>' +
           (i.lastError && i.status !== 'done' ? '<div class="err">' + esc(i.lastError) + '</div>' : '') +
@@ -553,7 +640,10 @@
         return '<div class="item"><div class="main"><b>' + esc(v.Vendor_Name) + (v.Category ? ' · ' + esc(v.Category) : '') + '</b>' +
           '<div class="sub">' + esc(v.Date) + ' · ' + esc(v.Voucher_ID) + (v.Description ? ' · ' + esc(v.Description) : '') + '</div>' +
           '<div class="sub">' + esc(v.Submitted_By) + (v.Voucher_Photo_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(v.Voucher_Photo_URL) + '">voucher</a>' : '') +
-          (v.Bill_Photo_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(v.Bill_Photo_URL) + '">bill</a>' : '') + '</div></div>' +
+          (v.Bill_Photo_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(v.Bill_Photo_URL) + '">bill</a>' : '') + '</div>' +
+          (!v.Voucher_Photo_URL || !v.Bill_Photo_URL ? '<div class="sub" style="margin-top:6px">' +
+            (!v.Voucher_Photo_URL ? addPhotoBtn('voucher', v.Voucher_ID, 'voucher', v.Outlet_ID) : '') +
+            (!v.Bill_Photo_URL ? addPhotoBtn('voucher', v.Voucher_ID, 'bill', v.Outlet_ID) : '') + '</div>' : '') + '</div>' +
           '<div class="amt">' + inr(v.Amount_INR) + '</div></div>';
       }).join('') : '<div class="empty">No vouchers</div>';
     } else if (histTab === 'due') {
@@ -562,7 +652,8 @@
         return '<div class="item"><div class="main"><b>' + esc(b.Vendor_Name) + '</b><div class="sub">' + esc(b.Date) + ' · ' + esc(b.Bill_ID) +
           (b.Bill_No ? ' · Bill ' + esc(b.Bill_No) : '') + ' · ' + (b.Status === 'PAID' ? '<span class="pill ok">Paid ' + esc(b.Paid_On) + '</span>' : '<span class="pill warn">Due</span>') + '</div>' +
           (b.Note ? '<div class="sub">' + esc(b.Note) + '</div>' : '') +
-          (b.Bill_Photo_URL ? '<div class="sub"><a target="_blank" rel="noopener" href="' + esc(b.Bill_Photo_URL) + '">bill photo</a></div>' : '') +
+          (b.Bill_Photo_URL ? '<div class="sub"><a target="_blank" rel="noopener" href="' + esc(b.Bill_Photo_URL) + '">bill photo</a></div>'
+            : '<div class="sub" style="margin-top:6px">' + addPhotoBtn('dueBill', b.Bill_ID, 'bill', b.Outlet_ID) + '</div>') +
           (b.Status === 'DUE' && isManager() ? '<button class="btn sm light" style="margin-top:6px" data-paid="' + esc(b.Bill_ID) + '">Mark paid</button>' : '') +
           '</div><div class="amt">' + inr(b.Amount_INR) + '</div></div>';
       }).join('') : '<div class="empty">No due bills</div>');
@@ -571,7 +662,8 @@
         return '<div class="item"><div class="main"><b>' + esc(d.Date) + '</b><div class="sub">Added ' + inr(d.Cash_Added_For_Banking) +
           ' · Collected ' + inr(d.Cash_Collected) + ' · Deposit ' + inr(d.Deposit) + '</div>' +
           (d.Remarks ? '<div class="sub">' + esc(d.Remarks) + '</div>' : '') + '<div class="sub">' + esc(d.Submitted_By) +
-          (d.Deposit_Slip_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(d.Deposit_Slip_URL) + '">deposit slip</a>' : '') + '</div></div></div>';
+          (d.Deposit_Slip_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(d.Deposit_Slip_URL) + '">deposit slip</a>' : '') + '</div>' +
+          (!d.Deposit_Slip_URL && Number(d.Deposit) > 0 ? '<div class="sub" style="margin-top:6px">' + addPhotoBtn('dailyCash', d.Entry_ID, 'slip', d.Outlet_ID) + '</div>' : '') + '</div></div>';
       }).join('') : '<div class="empty">No daily cash entries</div>';
     } else {
       var month = today().slice(0, 7);
@@ -588,6 +680,7 @@
     }
     el.innerHTML = seg + '<div class="card list">' + html + '</div>' + note;
     el.querySelectorAll('[data-t]').forEach(function (b) { b.onclick = function () { histTab = b.dataset.t; drawHistory(data, stale); }; });
+    bindAddPhoto(el, function () { drawHistory(data, stale); });
     el.querySelectorAll('[data-paid]').forEach(function (b) {
       b.onclick = function () {
         if (!confirm('Mark bill ' + b.dataset.paid + ' as paid today?')) return;
@@ -642,7 +735,8 @@
       return '<div class="item"><div class="main"><b>' + esc(l.party) + (l.category ? ' · ' + esc(l.category) : '') + '</b>' +
         '<div class="sub">' + esc(l.date) + ' · ' + esc(l.ref) + (l.desc ? ' · ' + esc(l.desc) : '') + '</div>' +
         '<div class="sub">' + (notImprest ? '<span class="pill">' + esc(l.mode) + ' · not from imprest</span> · ' : '') +
-        'Balance ' + inr(l.balance) + (l.url ? ' · <a target="_blank" rel="noopener" href="' + esc(l.url) + '">' + (isIn ? 'proof' : 'voucher') + '</a>' : '') + '</div></div>' +
+        'Balance ' + inr(l.balance) + (l.url ? ' · <a target="_blank" rel="noopener" href="' + esc(l.url) + '">' + (isIn ? 'proof' : 'voucher') + '</a>' : '') + '</div>' +
+        (!l.url ? '<div class="sub" style="margin-top:6px">' + addPhotoBtn(isIn ? 'reimburse' : 'voucher', l.ref, isIn ? 'proof' : 'voucher', L.outletId) + '</div>' : '') + '</div>' +
         '<div class="amt" style="color:' + (isIn ? 'var(--ok)' : notImprest ? 'var(--muted)' : 'inherit') + '">' + (isIn ? '+' : '−') + inr(l.amount) + '</div></div>';
     }).join('');
     var tools = isManager() ? '<div class="card"><h2>Imprest register (Google Sheet)</h2>' +
@@ -667,6 +761,7 @@
       }).join('') : '<div class="empty">No expenses this month</div>') + '</div>' +
       '<div class="card list"><h2>Register</h2>' + (lines || '<div class="empty">No entries this month</div>') + '</div>' + tools +
       '<p class="muted center">' + (stale ? 'Saved copy · refreshing…' : 'Updated ' + ago(L.fetchedAt)) + '</p>';
+    bindAddPhoto(el, function () { drawImprest(L, stale); });
     el.querySelectorAll('[data-build]').forEach(function (b) {
       b.onclick = function () {
         var win = window.open('', '_blank');   // open now, while the tap still counts, so the browser allows it
@@ -678,6 +773,172 @@
         }).catch(function (e) { if (win) win.close(); busy(b, false); apiError(e); });
       };
     });
+  }
+
+  // ───────────── accounts: vouchers + bills, grouped, exportable ─────────────
+
+  var acc = null;   // remembered filters for this session
+
+  function monthStart() { return today().slice(0, 8) + '01'; }
+
+  function viewAccounts() {
+    if (!acc) acc = { outletId: activeOutlets().length > 1 ? 'ALL' : (outlet() ? outlet().id : 'ALL'), from: monthStart(), to: today(),
+      vendor: '', type: 'all', group: 'date' };
+    var outs = activeOutlets();
+    $app.innerHTML = header('Accounts', { sub: false }) +
+      '<form class="card" id="accF">' +
+      (outs.length > 1 ? '<label for="aOut">Outlet</label><select id="aOut"><option value="ALL">All outlets</option>' +
+        outs.map(function (o) { return '<option value="' + esc(o.id) + '"' + (acc.outletId === o.id ? ' selected' : '') + '>' + esc(o.name) + '</option>'; }).join('') + '</select>' : '') +
+      '<div class="row"><div><label for="aFrom">From</label><input id="aFrom" type="date" value="' + esc(acc.from) + '" max="' + today() + '"></div>' +
+      '<div><label for="aTo">To</label><input id="aTo" type="date" value="' + esc(acc.to) + '" max="' + today() + '"></div></div>' +
+      '<div class="row"><div><label for="aType">Show</label><select id="aType">' +
+        [['all', 'Vouchers + bills'], ['vouchers', 'Vouchers only'], ['bills', 'Due bills only']].map(function (t) {
+          return '<option value="' + t[0] + '"' + (acc.type === t[0] ? ' selected' : '') + '>' + t[1] + '</option>'; }).join('') + '</select></div>' +
+      '<div><label for="aVendor">Vendor</label><input id="aVendor" placeholder="Any" value="' + esc(acc.vendor) + '"></div></div>' +
+      '<button class="btn accent" type="submit">Show</button></form>' +
+      '<div class="seg" id="accG">' + [['date', 'Date wise'], ['vendor', 'Vendor wise'], ['voucher', 'Voucher wise']].map(function (t) {
+        return '<button type="button" data-g="' + t[0] + '" class="' + (acc.group === t[0] ? 'on' : '') + '">' + t[1] + '</button>'; }).join('') + '</div>' +
+      '<div id="accOut"><div class="empty">Loading…</div></div>';
+    document.getElementById('accF').onsubmit = function (e) {
+      e.preventDefault();
+      var o = document.getElementById('aOut');
+      acc.outletId = o ? o.value : (outlet() ? outlet().id : 'ALL');
+      acc.from = document.getElementById('aFrom').value; acc.to = document.getElementById('aTo').value;
+      acc.type = document.getElementById('aType').value; acc.vendor = document.getElementById('aVendor').value.trim();
+      loadAccounts();
+    };
+    document.querySelectorAll('#accG [data-g]').forEach(function (b) {
+      b.onclick = function () {
+        acc.group = b.dataset.g;
+        document.querySelectorAll('#accG [data-g]').forEach(function (x) { x.classList.toggle('on', x === b); });
+        if (acc.data) drawAccounts(acc.data);
+      };
+    });
+    loadAccounts();
+  }
+
+  function loadAccounts() {
+    var el = document.getElementById('accOut');
+    el.innerHTML = '<div class="empty">Loading…</div>';
+    OM.api.call('accounts', { outletId: acc.outletId, from: acc.from, to: acc.to, vendor: acc.vendor, type: acc.type }).then(function (d) {
+      acc.data = d;
+      if (document.getElementById('accOut')) drawAccounts(d);
+    }).catch(function (e) {
+      if (e instanceof OM.api.ApiError && e.code === 'AUTH') return logout(true);
+      el.innerHTML = '<div class="card empty">' + esc(e.message) + '</div>';
+    });
+  }
+
+  /** Splits rows into [{key, label, rows, total}] for the chosen grouping. */
+  function groupRows(rows, by) {
+    if (by === 'voucher') {
+      var sorted = rows.slice().sort(function (a, b) { return a.id < b.id ? -1 : a.id > b.id ? 1 : 0; });
+      return [{ key: 'all', label: '', rows: sorted, total: sorted.reduce(function (s, r) { return s + r.amount; }, 0) }];
+    }
+    var map = {}, order = [];
+    rows.forEach(function (r) {
+      var k = by === 'vendor' ? (r.vendor || '—') : r.date;
+      if (!map[k]) { map[k] = { key: k, label: k, rows: [], total: 0 }; order.push(k); }
+      map[k].rows.push(r); map[k].total += r.amount;
+    });
+    var groups = order.map(function (k) { return map[k]; });
+    if (by === 'vendor') groups.sort(function (a, b) { return b.total - a.total; });
+    return groups;
+  }
+
+  function accRow(r) {
+    var links = (r.voucherUrl ? '<a target="_blank" rel="noopener" href="' + esc(r.voucherUrl) + '">voucher</a>' : '') +
+      (r.billUrl ? (r.voucherUrl ? ' · ' : '') + '<a target="_blank" rel="noopener" href="' + esc(r.billUrl) + '">bill</a>' : '');
+    var add = r.kind === 'Voucher'
+      ? (!r.voucherUrl ? addPhotoBtn('voucher', r.id, 'voucher', r.outletId) : '') + (!r.billUrl ? addPhotoBtn('voucher', r.id, 'bill', r.outletId) : '')
+      : (!r.billUrl ? addPhotoBtn('dueBill', r.id, 'bill', r.outletId) : '');
+    return '<div class="item"><div class="main"><b>' + esc(r.vendor) + (r.category ? ' · ' + esc(r.category) : '') + '</b>' +
+      '<div class="sub">' + esc(r.date) + ' · ' + esc(r.id) + (r.ref ? ' · Ref ' + esc(r.ref) : '') + ' · ' + esc(r.outlet) + '</div>' +
+      '<div class="sub"><span class="pill' + (r.kind === 'Voucher' ? '' : r.status === 'Due' ? ' warn' : ' ok') + '">' + esc(r.kind === 'Voucher' ? r.status : r.kind + ' · ' + r.status) + '</span>' +
+      (r.description ? ' · ' + esc(r.description) : '') + (links ? ' · ' + links : '') + '</div>' +
+      (add ? '<div class="sub" style="margin-top:6px">' + add + '</div>' : '') +
+      '</div><div class="amt">' + inr(r.amount) + '</div></div>';
+  }
+
+  function drawAccounts(d) {
+    var el = document.getElementById('accOut');
+    if (!el) return;
+    var groups = groupRows(d.rows, acc.group);
+    var vCount = d.rows.filter(function (r) { return r.kind === 'Voucher'; }).length;
+    var missing = d.rows.filter(function (r) { return r.kind === 'Voucher' ? (!r.voucherUrl || !r.billUrl) : !r.billUrl; }).length;
+    el.innerHTML = '<div class="card"><div class="stat"><span>' + esc(d.from) + ' → ' + esc(d.to) + '</span><b>' + inr(d.total) + '</b></div>' +
+      '<div class="stat"><span>Vouchers / due bills</span><span>' + vCount + ' / ' + (d.rows.length - vCount) + '</span></div>' +
+      (missing ? '<div class="stat"><span>Missing a photo</span><span class="pill warn">' + missing + '</span></div>' : '') +
+      '<div class="row" style="margin-top:10px"><div><button type="button" class="btn light" id="accCsv">⬇ Excel (CSV)</button></div>' +
+      '<div><button type="button" class="btn light" id="accPrint">🖨 Print list</button></div></div>' +
+      '<button type="button" class="btn light" id="accPics" style="margin-top:8px">📄 PDF of voucher & bill photos</button><div id="accMsg" class="muted"></div></div>' +
+      (d.rows.length ? groups.map(function (gp) {
+        return '<div class="card list">' + (gp.label ? '<div class="stat"><b>' + esc(gp.label) + '</b><b>' + inr(gp.total) + '</b></div>' : '') +
+          gp.rows.map(accRow).join('') + '</div>';
+      }).join('') : '<div class="card empty">Nothing in this period</div>');
+    document.getElementById('accCsv').onclick = function () { exportCsv(d, groups); };
+    document.getElementById('accPrint').onclick = function () { printAccounts(d, groups); };
+    document.getElementById('accPics').onclick = function () {
+      var b = this, msg = document.getElementById('accMsg');
+      var win = window.open('', '_blank');   // open now while the tap counts, so the browser allows it
+      busy(b, true, 'Making PDF… (can take a minute)');
+      OM.api.call('photosPdf', { outletId: acc.outletId, from: acc.from, to: acc.to, vendor: acc.vendor, type: acc.type, group: acc.group },
+        { timeoutMs: 330000 }).then(function (r) {
+        busy(b, false);
+        msg.innerHTML = 'Ready: <a target="_blank" rel="noopener" href="' + esc(r.url) + '">open PDF</a> · ' + r.photos + ' photos' +
+          (r.skipped ? ' · ' + r.skipped + ' left out (max 120 per PDF — pick fewer days)' : '') + ' · saved in Drive → Exports';
+        if (win) win.location = r.url;
+      }).catch(function (e) { if (win) win.close(); busy(b, false); apiError(e); });
+    };
+    bindAddPhoto(el, function () { drawAccounts(d); });
+  }
+
+  function accTitle(d) {
+    var o = acc.outletId === 'ALL' ? 'All outlets' : ((activeOutlets().filter(function (x) { return x.id === acc.outletId; })[0] || {}).name || '');
+    var g = { date: 'Date wise', vendor: 'Vendor wise', voucher: 'Voucher wise' }[acc.group];
+    return o + ' — ' + g + ' — ' + d.from + ' to ' + d.to;
+  }
+
+  function exportCsv(d, groups) {
+    function cell(v) { v = v === undefined || v === null ? '' : String(v); return /[",\n]/.test(v) || /^[=+\-@]/.test(v) ? '"' + v.replace(/"/g, '""').replace(/^([=+\-@])/, "'$1") + '"' : v; }
+    var head = ['Date', 'Type', 'Voucher / Bill no.', 'Outlet', 'Vendor', 'Category', 'Description', 'Bill ref', 'Paid by / Status', 'Amount (INR)', 'Voucher photo', 'Bill photo', 'Entered by'];
+    var lines = [[accTitle(d)], [], head];
+    groups.forEach(function (gp) {
+      gp.rows.forEach(function (r) {
+        lines.push([r.date, r.kind, r.id, r.outlet, r.vendor, r.category, r.description, r.ref, r.status, r.amount.toFixed(2), r.voucherUrl, r.billUrl, r.by]);
+      });
+      if (gp.label) lines.push(['', '', '', '', '', '', '', '', 'Subtotal — ' + gp.label, gp.total.toFixed(2)], []);
+    });
+    lines.push(['', '', '', '', '', '', '', '', 'GRAND TOTAL', Number(d.total).toFixed(2)]);
+    var csv = '\ufeff' + lines.map(function (l) { return l.map(cell).join(','); }).join('\r\n');
+    var blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'accounts_' + acc.group + '_' + d.from + '_to_' + d.to + '.csv';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 5000);
+    toast('Downloaded ✓ Opens in Excel / Google Sheets');
+  }
+
+  function printAccounts(d, groups) {
+    var rows = groups.map(function (gp) {
+      return (gp.label ? '<tr class="g"><td colspan="6">' + esc(gp.label) + '</td><td class="n">' + inr(gp.total) + '</td></tr>' : '') +
+        gp.rows.map(function (r) {
+          return '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.id) + '</td><td>' + esc(r.outlet) + '</td><td>' + esc(r.vendor) +
+            '</td><td>' + esc(r.description) + '</td><td>' + esc(r.kind === 'Voucher' ? r.status : r.status) + '</td><td class="n">' + inr(r.amount) + '</td></tr>';
+        }).join('');
+    }).join('');
+    var w = window.open('', '_blank');
+    if (!w) { toast('Allow pop-ups to print', true); return; }
+    w.document.write('<!doctype html><meta charset="utf-8"><title>' + esc(accTitle(d)) + '</title><style>' +
+      'body{font:13px system-ui,sans-serif;margin:24px;color:#0f172a}h1{font-size:18px;margin:0 0 4px}p{color:#64748b;margin:0 0 14px}' +
+      'table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #e2e8f0;padding:6px;text-align:left;vertical-align:top}' +
+      'th{background:#0f172a;color:#fff}.n{text-align:right;white-space:nowrap}.g td{background:#f1f5f9;font-weight:700}tfoot td{font-weight:700;border-top:2px solid #0f172a}' +
+      '</style><h1>' + esc((state.boot.settings && state.boot.settings.Company_Name) || OM_CONFIG.appName || 'Outlet CMS') + ' — Accounts</h1><p>' + esc(accTitle(d)) + '</p>' +
+      '<table><thead><tr><th>Date</th><th>No.</th><th>Outlet</th><th>Vendor</th><th>Description</th><th>Paid by / Status</th><th class="n">Amount</th></tr></thead><tbody>' +
+      rows + '</tbody><tfoot><tr><td colspan="6">Total</td><td class="n">' + inr(d.total) + '</td></tr></tfoot></table>' +
+      '<script>window.onload=function(){window.print()}<\/script>');
+    w.document.close();
   }
 
   // ───────────── more / account ─────────────
@@ -925,6 +1186,7 @@
       if (r === 'uploads') return viewUploads();
       if (r === 'history') return viewHistory();
       if (r === 'imprest') return viewImprest();
+      if (r === 'accounts') return viewAccounts();
       if (r === 'more') return viewMore();
       if (r === 'password') return viewPassword();
       if (r === 'reports') return viewReports();

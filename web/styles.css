@@ -86,3 +86,21 @@ textarea { min-height: 70px; resize: vertical; }
 .banner.bad { background: #fee2e2; color: #991b1b; }
 .banner.ok { background: #dcfce7; color: #166534; }
 .card.install { border: 2px solid var(--accent); }
+
+/* crop screen */
+.cropper { position: fixed; inset: 0; z-index: 1000; background: #0b1120; color: #fff; display: flex; flex-direction: column;
+  padding-bottom: var(--safe-b); touch-action: none; }
+.crop-top, .crop-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 12px; }
+.crop-bar { justify-content: center; }
+.crop-top b { font-size: 16px; }
+.crop-stage { flex: 1; position: relative; min-height: 0; }
+.crop-stage canvas { position: absolute; inset: 0; touch-action: none; }
+.crop-hint { text-align: center; color: #94a3b8; font-size: 13px; margin: 0 0 12px; }
+.cropper .btn { width: auto; margin: 0; }
+
+/* bottom sheet (Add photo) */
+.sheet { position: fixed; inset: 0; z-index: 900; background: rgba(15,23,42,.5); display: flex; align-items: flex-end; }
+.sheet-card { background: #fff; width: 100%; border-radius: 18px 18px 0 0; padding: 16px 16px calc(16px + var(--safe-b)); }
+.sheet-card h2 { margin: 0 0 4px; font-size: 17px; }
+.sheet-card .pick { display: grid; gap: 8px; margin: 12px 0 8px; }
+.btn.sm.addph { width: auto; display: inline-block; margin: 2px 4px 2px 0; }

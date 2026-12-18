@@ -267,4 +267,58 @@ ok('deposit slip saves on daily cash; new vendors join the outlet drop-down for 
   assert(boot.lists.VENDOR.some((l) => l.value === 'Sharma Dairy' && l.outletId === usnId && l.active));
 });
 
+ok('add a missing photo later: fills empty slot once, never replaces, outlet-checked', () => {
+  const st = g.post({ action: 'login', data: { username: 'usha2', password: 'pass1' } });
+  const tok = st.data.token, usnId = st.data.bootstrap.outlets[0].id;
+  const pic = { data: tinyJpeg, mime: 'image/jpeg' };
+  const v = g.post({ action: 'submitVoucher', token: tok, data: { clientId: 'attatt-001', outletId: usnId, date: today,
+    vendor: 'Late Bill Co', amount: 25, photos: { voucher: pic } } }).data.id;
+  const add = (kind, extra) => g.post({ action: 'attachPhoto', token: tok, data: Object.assign({ clientId: 'attach-' + kind + '-' + v,
+    recordType: 'voucher', recordId: v, kind, photos: { [kind]: pic } }, extra || {}) });
+  const first = add('bill');
+  assert(first.ok && !first.data.already, JSON.stringify(first));
+  const row = () => g.readAll_('Vouchers').find((x) => x.Voucher_ID === v);
+  const url = row().Bill_Photo_URL;
+  assert(/^https:\/\/drive/.test(url));
+  const again = add('bill');
+  assert(again.ok && again.data.already, 'retry is safe');
+  assert.strictEqual(row().Bill_Photo_URL, url, 'never replaced');
+  assert(add('voucher').data.already, 'voucher photo already there');
+  assert.strictEqual(add('slip').code, 'VALIDATION');
+  assert.strictEqual(g.post({ action: 'attachPhoto', token: tok, data: { recordType: 'voucher', recordId: 'VCH-NOPE', kind: 'bill', photos: { bill: pic } } }).code, 'VALIDATION');
+  // Staff of another outlet cannot touch it.
+  const imp = g.readAll_('Outlets').find((o) => o.Outlet_Code === 'IMP');
+  const v2 = g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'attatt-002', outletId: imp.Outlet_ID, date: today,
+    vendor: 'X', amount: 5, photos: { voucher: pic } } }).data.id;
+  assert.strictEqual(g.post({ action: 'attachPhoto', token: tok, data: { recordType: 'voucher', recordId: v2, kind: 'bill', photos: { bill: pic } } }).code, 'FORBIDDEN');
+  assert(g.readAll_('Logs').some((l) => /Added bill photo to/.test(l.Message || '')));
+});
+
+ok('accounts: date range, outlet scope, vendor filter, bills + vouchers', () => {
+  const all = g.post({ action: 'accounts', token: A(), data: { outletId: 'ALL', from: yesterday, to: today } });
+  assert(all.ok, JSON.stringify(all));
+  assert(all.data.rows.some((r) => r.kind === 'Voucher') && all.data.rows.some((r) => r.kind === 'Due bill'));
+  assert.strictEqual(all.data.total, Math.round(all.data.rows.reduce((s, r) => s + r.amount, 0) * 100) / 100);
+  const late = g.post({ action: 'accounts', token: A(), data: { outletId: 'ALL', from: yesterday, to: today, vendor: 'late bill', type: 'vouchers' } }).data;
+  assert(late.rows.length >= 1 && late.rows.every((r) => /late bill/i.test(r.vendor) && r.kind === 'Voucher'));
+  const st = g.post({ action: 'login', data: { username: 'usha2', password: 'pass1' } });
+  const mine = g.post({ action: 'accounts', token: st.data.token, data: { outletId: 'ALL', from: yesterday, to: today } }).data;
+  const usnId = st.data.bootstrap.outlets[0].id;
+  assert(mine.rows.length && mine.rows.every((r) => r.outletId === usnId), 'staff see only their outlet');
+  const imp = g.readAll_('Outlets').find((o) => o.Outlet_Code === 'IMP');
+  assert.strictEqual(g.post({ action: 'accounts', token: st.data.token, data: { outletId: imp.Outlet_ID, from: today, to: today } }).code, 'FORBIDDEN');
+  assert.strictEqual(g.post({ action: 'accounts', token: A(), data: { outletId: 'ALL', from: today, to: yesterday } }).code, 'VALIDATION');
+  assert.strictEqual(g.post({ action: 'accounts', token: A(), data: { outletId: 'ALL', from: '2020-01-01', to: today } }).code, 'VALIDATION');
+});
+
+ok('photos PDF: one file with the photos of the filtered entries, saved in Drive Exports', () => {
+  const r = g.post({ action: 'photosPdf', token: A(), data: { outletId: 'ALL', from: yesterday, to: today, vendor: 'late bill', group: 'vendor' } });
+  assert(r.ok, JSON.stringify(r));
+  assert(r.data.photos >= 2, 'voucher + added bill photo');
+  const f = g.__state.files.find((x) => /^Photos vendor/.test(x.name));
+  assert(f && /Exports/.test(f.path), f && f.path);
+  assert(/data:image\/jpeg;base64,/.test(f.blob.html) && /Late Bill Co/.test(f.blob.html));
+  assert.strictEqual(g.post({ action: 'photosPdf', token: A(), data: { outletId: 'ALL', from: today, to: today, vendor: 'zzz-none' } }).code, 'VALIDATION');
+});
+
 console.log('\n' + pass + ' backend checks passed');

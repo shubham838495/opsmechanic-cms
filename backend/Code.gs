@@ -133,6 +133,9 @@ var ACTIONS = {
   submitDueBill:    { fn: submitDueBill_ },
   submitDailyCash:  { fn: submitDailyCash_ },
   submitReimbursement: { fn: submitReimbursement_ },
+  attachPhoto:      { fn: attachPhoto_ },
+  accounts:         { fn: accounts_ },
+  photosPdf:        { fn: photosPdf_ },
   imprest:          { fn: imprest_ },
   buildImprestSheet: { fn: buildImprestSheet_, roles: ['ADMIN', 'MANAGER'] },
   history:          { fn: history_ },
@@ -622,6 +625,191 @@ function publicRecord_(r) {
   var o = {};
   Object.keys(r).forEach(function (k) { if (k !== '_row') o[k] = r[k] instanceof Date ? fmtDate_(r[k]) : r[k]; });
   return o;
+}
+
+// ───────────────────────── add a missing photo later ─────────────────────────
+
+/** Which photo slots each record type has. A slot can be filled once and is never replaced. */
+var ATTACH_SLOTS = {
+  voucher:   { sheet: 'Vouchers', idCol: 'Voucher_ID', prefix: 'VCH', kinds: { voucher: 'Voucher_Photo_URL', bill: 'Bill_Photo_URL' } },
+  dueBill:   { sheet: 'Due_Bills', idCol: 'Bill_ID', prefix: 'DUE', kinds: { bill: 'Bill_Photo_URL' } },
+  dailyCash: { sheet: 'Daily_Cash', idCol: 'Entry_ID', prefix: 'DC', kinds: { slip: 'Deposit_Slip_URL' } },
+  reimburse: { sheet: 'Imprest_Reimbursements', idCol: 'Reimb_ID', prefix: 'RMB', kinds: { proof: 'Proof_URL' } }
+};
+
+function findById_(sheetName, idCol, id) {
+  var sh = sheet_(sheetName);
+  var last = sh.getLastRow();
+  if (last < 2) return null;
+  var h = headers_(sh);
+  var col = h.indexOf(idCol) + 1;
+  var ids = sh.getRange(2, col, last - 1, 1).getValues();
+  for (var i = 0; i < ids.length; i++) {
+    if (String(ids[i][0]) === id) {
+      var row = sh.getRange(i + 2, 1, 1, h.length).getValues()[0];
+      var o = { _row: i + 2 };
+      h.forEach(function (k, j) { o[k] = row[j] instanceof Date ? fmtDate_(row[j]) : row[j]; });
+      return o;
+    }
+  }
+  return null;
+}
+
+/**
+ * Adds a photo/PDF to a saved entry, only where that slot is still empty.
+ * Safe to retry: if the slot is already filled it just says so and changes nothing.
+ */
+function attachPhoto_(d, user) {
+  var slot = ATTACH_SLOTS[String(d.recordType || '')];
+  if (!slot) fail_('VALIDATION', 'Unknown entry type.');
+  var col = slot.kinds[String(d.kind || '')];
+  if (!col) fail_('VALIDATION', 'This entry has no such photo.');
+  var id = clean_(d.recordId);
+  if (!id) fail_('VALIDATION', 'Missing entry number.');
+  var photo = d.photos && d.photos[d.kind];
+  if (!photo) fail_('VALIDATION', 'Add the photo or PDF.');
+
+  var rec = findById_(slot.sheet, slot.idCol, id);
+  if (!rec) fail_('VALIDATION', 'Entry ' + id + ' was not found.');
+  var outlet = requireOutlet_(user, rec.Outlet_ID);
+  if (String(rec[col] || '')) return { id: id, url: String(rec[col]), already: true };
+
+  var file = savePhoto_(photo, outlet, rec.Date, slot.prefix + '_' + d.kind + '_' + id + '_added');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    var again = findById_(slot.sheet, slot.idCol, id);
+    if (String(again[col] || '')) { file.setTrashed(true); return { id: id, url: String(again[col]), already: true }; }
+    var patch = {};
+    patch[col] = file.getUrl();
+    updateRow_(slot.sheet, again._row, patch);
+    SpreadsheetApp.flush();
+    log_('INFO', 'attachPhoto', user.Username, 'Added ' + d.kind + ' photo to ' + id + ' at ' + nowStamp_(), file.getUrl());
+    return { id: id, url: patch[col], already: false };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// ───────────────────────── accounts (vouchers + bills, all outlets) ─────────────────────────
+
+/**
+ * Vouchers and due bills for the outlets this user can see, between two dates.
+ * Filters: outletId ('ALL' or one), from/to (yyyy-MM-dd, max 370 days), vendor (contains), type.
+ */
+function accounts_(d, user) {
+  var from = requireDate_(d.from), to = requireDate_(d.to);
+  if (from > to) fail_('VALIDATION', '"From" date is after "To" date.');
+  var span = (new Date(to + 'T00:00:00Z') - new Date(from + 'T00:00:00Z')) / 86400000;
+  if (span > 370) fail_('VALIDATION', 'Pick at most one year at a time.');
+  var outletId = clean_(d.outletId) || 'ALL';
+  if (outletId !== 'ALL') requireOutletForRead_(user, outletId);
+  var vendor = clean_(d.vendor).toLowerCase();
+  var type = String(d.type || 'all');
+  function keep(r) {
+    var date = String(r.Date);
+    if (date < from || date > to) return false;
+    if (outletId !== 'ALL' ? String(r.Outlet_ID) !== outletId : !canAccessOutlet_(user, r.Outlet_ID)) return false;
+    if (vendor && String(r.Vendor_Name || '').toLowerCase().indexOf(vendor) === -1) return false;
+    return true;
+  }
+  var rows = [];
+  if (type === 'all' || type === 'vouchers') {
+    readAll_('Vouchers').filter(keep).forEach(function (v) {
+      rows.push({ kind: 'Voucher', id: String(v.Voucher_ID), date: String(v.Date), outletId: String(v.Outlet_ID),
+        outlet: String(v.Outlet_Name), vendor: String(v.Vendor_Name), category: String(v.Category || ''),
+        description: String(v.Description || ''), ref: String(v.Bill_Ref_No || ''), amount: Number(v.Amount_INR) || 0,
+        status: String(v.Payment_Mode || 'Imprest Cash'), voucherUrl: String(v.Voucher_Photo_URL || ''),
+        billUrl: String(v.Bill_Photo_URL || ''), by: String(v.Submitted_By || '') });
+    });
+  }
+  if (type === 'all' || type === 'bills') {
+    readAll_('Due_Bills').filter(keep).forEach(function (b) {
+      rows.push({ kind: 'Due bill', id: String(b.Bill_ID), date: String(b.Date), outletId: String(b.Outlet_ID),
+        outlet: String(b.Outlet_Name), vendor: String(b.Vendor_Name), category: '', description: String(b.Note || ''),
+        ref: String(b.Bill_No || ''), amount: Number(b.Amount_INR) || 0,
+        status: b.Status === 'PAID' ? 'Paid ' + String(b.Paid_On || '') : 'Due', voucherUrl: '',
+        billUrl: String(b.Bill_Photo_URL || ''), by: String(b.Submitted_By || '') });
+    });
+  }
+  rows.sort(function (a, b) { return a.date !== b.date ? (a.date < b.date ? 1 : -1) : (a.id < b.id ? 1 : -1); });
+  var total = rows.reduce(function (s, r) { return s + r.amount; }, 0);
+  return { from: from, to: to, rows: rows, total: Math.round(total * 100) / 100 };
+}
+
+// ───────────────────────── PDF of voucher / bill photos ─────────────────────────
+
+var PDF_MAX_PHOTOS = 120;   // keeps one export inside Apps Script's time and size limits
+
+function driveIdFromUrl_(url) {
+  var m = /\/d\/([A-Za-z0-9_-]{10,})/.exec(String(url || '')) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(String(url || ''));
+  return m ? m[1] : '';
+}
+
+function htmlEsc_(s) {
+  return String(s === undefined || s === null ? '' : s).replace(/[&<>"]/g, function (c) {
+    return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+  });
+}
+
+/**
+ * Builds one PDF with the voucher and bill photos for the same filters as Accounts,
+ * ordered date / vendor / voucher wise. Saves it in Drive and returns its link.
+ */
+function photosPdf_(d, user) {
+  var data = accounts_(d, user);
+  var by = String(d.group || 'date');
+  var rows = data.rows.slice();
+  if (by === 'vendor') rows.sort(function (a, b) { return a.vendor !== b.vendor ? (a.vendor < b.vendor ? -1 : 1) : (a.date < b.date ? -1 : 1); });
+  else if (by === 'voucher') rows.sort(function (a, b) { return a.id < b.id ? -1 : 1; });
+  else rows.sort(function (a, b) { return a.date !== b.date ? (a.date < b.date ? -1 : 1) : (a.id < b.id ? -1 : 1); });
+
+  var photoCount = 0, skipped = 0, parts = [];
+  rows.forEach(function (r) {
+    var pics = [];
+    [['Voucher', r.voucherUrl], ['Bill', r.billUrl]].forEach(function (p) {
+      if (!p[1]) return;
+      var id = driveIdFromUrl_(p[1]);
+      if (!id) return;
+      if (photoCount >= PDF_MAX_PHOTOS) { skipped++; return; }
+      try {
+        var blob = DriveApp.getFileById(id).getBlob();
+        var mime = blob.getContentType();
+        if (/^image\//.test(mime)) {
+          pics.push('<div class="pic"><div class="cap">' + p[0] + '</div><img src="data:' + mime + ';base64,' +
+            Utilities.base64Encode(blob.getBytes()) + '"></div>');
+          photoCount++;
+        } else {
+          pics.push('<div class="pic"><div class="cap">' + p[0] + ' (PDF file — open link)</div><a href="' + htmlEsc_(p[1]) + '">' + htmlEsc_(p[1]) + '</a></div>');
+        }
+      } catch (e) {
+        pics.push('<div class="pic"><div class="cap">' + p[0] + ' — could not open file</div></div>');
+      }
+    });
+    parts.push('<div class="entry"><div class="hd"><b>' + htmlEsc_(r.date) + ' · ' + htmlEsc_(r.id) + ' · ' + htmlEsc_(r.vendor) +
+      '</b><span>₹' + r.amount.toFixed(2) + '</span></div><div class="sub">' + htmlEsc_(r.outlet) + ' · ' + htmlEsc_(r.kind) + ' · ' +
+      htmlEsc_(r.status) + (r.ref ? ' · Ref ' + htmlEsc_(r.ref) : '') + (r.description ? ' · ' + htmlEsc_(r.description) : '') + '</div>' +
+      (pics.length ? pics.join('') : '<div class="none">No photo attached</div>') + '</div>');
+  });
+  if (!rows.length) fail_('VALIDATION', 'Nothing in this period.');
+
+  var title = (companyName_() || APP_NAME) + ' — Voucher & bill photos';
+  var sub = (d.outletId && d.outletId !== 'ALL' ? requireOutletForRead_(user, d.outletId).Outlet_Name : 'All outlets') + ' · ' +
+    { date: 'Date wise', vendor: 'Vendor wise', voucher: 'Voucher wise' }[by] + ' · ' + data.from + ' to ' + data.to +
+    ' · ' + rows.length + ' entries · Total ₹' + data.total.toFixed(2);
+  var html = '<html><head><meta charset="utf-8"><style>' +
+    'body{font-family:Arial,sans-serif;font-size:11px;color:#0f172a}h1{font-size:16px;margin:0}.top{color:#64748b;margin:2px 0 12px}' +
+    '.entry{page-break-inside:avoid;border-top:2px solid #0f172a;padding:8px 0 10px}.hd{display:flex;justify-content:space-between;font-size:12px}' +
+    '.sub{color:#475569;margin:2px 0 6px}.pic{margin:6px 0}.cap{font-weight:bold;margin-bottom:3px}img{max-width:100%;max-height:820px}' +
+    '.none{color:#b45309}.warn{color:#b45309;margin-top:12px}</style></head><body>' +
+    '<h1>' + htmlEsc_(title) + '</h1><div class="top">' + htmlEsc_(sub) + '</div>' + parts.join('') +
+    (skipped ? '<div class="warn">' + skipped + ' more photo(s) not included (max ' + PDF_MAX_PHOTOS + ' per PDF). Pick a shorter date range.</div>' : '') +
+    '</body></html>';
+  var name = 'Photos ' + by + ' ' + data.from + ' to ' + data.to + '.pdf';
+  var pdf = Utilities.newBlob(html, 'text/html', 'photos.html').getAs('application/pdf').setName(name);
+  var file = subFolder_(rootPhotoFolder_(), 'Exports').createFile(pdf);
+  log_('INFO', 'photosPdf', user.Username, 'Made ' + name + ' (' + photoCount + ' photos)', file.getUrl());
+  return { url: file.getUrl(), photos: photoCount, skipped: skipped, entries: rows.length };
 }
 
 // ───────────────────────── history ─────────────────────────
