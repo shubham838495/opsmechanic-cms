@@ -182,4 +182,64 @@ ok('PDF voucher saves as .pdf; other file types refused', () => {
   assert.strictEqual(bad.code, 'VALIDATION');
 });
 
+ok('imprest: fixed float, spend, reimburse, ledger and register sheet', () => {
+  const boot = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Imprest Test', code: 'IMP', area: 'Indore', openingImprest: 20000 } });
+  assert(boot.ok, JSON.stringify(boot));
+  const imp = boot.data.outlets.find((o) => o.code === 'IMP');
+  assert.strictEqual(imp.openingImprest, 20000);
+  assert.deepStrictEqual(boot.data.reimburseModes, ['Cash', 'Bank transfer', 'UPI', 'Cheque']);
+  const month = today.slice(0, 7);
+  const prev = g.prevMonth_(month);
+  const photos = { voucher: { data: tinyJpeg, mime: 'image/jpeg' } };
+  let n = 0;
+  const v = (date, amount, mode) => g.post({ action: 'submitVoucher', token: A(), data: {
+    clientId: 'impimpim-' + (++n), outletId: imp.id, date, vendor: 'Dairy', category: 'Milk', amount, paymentMode: mode, photos } });
+  assert(v(prev + '-15', 1000, 'Imprest Cash').ok);
+  assert(v(prev + '-16', 500, 'UPI').ok);
+  assert(v(today, 300, 'Imprest Cash').ok);
+  assert(v(today, 200, 'UPI').ok);
+  const r = g.post({ action: 'submitReimbursement', token: A(), data: { clientId: 'reimreim-1', outletId: imp.id, date: today, amount: 1000, mode: 'Bank transfer', refNo: 'NEFT123' } });
+  assert(r.ok, JSON.stringify(r));
+  assert(/^RMB-IMP-\d{6}-001$/.test(r.data.id), r.data.id);
+  assert.strictEqual(g.post({ action: 'submitReimbursement', token: A(), data: { clientId: 'reimreim-2', outletId: imp.id, date: today, amount: 5, mode: 'Gold' } }).code, 'VALIDATION');
+
+  const L = g.post({ action: 'imprest', token: A(), data: { outletId: imp.id, month } }).data;
+  assert.strictEqual(L.imprestAmount, 20000);
+  assert.strictEqual(L.opening, 19000, 'last month spent 1000 from imprest; UPI 500 does not count');
+  assert.strictEqual(L.received, 1000);
+  assert.strictEqual(L.spent, 300);
+  assert.strictEqual(L.closing, 19700);
+  assert.strictEqual(L.toReimburse, 300);
+  assert.strictEqual(L.otherPaid, 200);
+  assert.strictEqual(L.byCategory.Milk, 500);
+  assert.strictEqual(L.lines[0].kind, 'IN', 'money in comes first on the same day');
+  assert.strictEqual(L.lines[L.lines.length - 1].balance, 19700);
+
+  assert(g.post({ action: 'saveUser', token: A(), data: { name: 'Usha Staff 2', username: 'usha2', password: 'pass1', role: 'STAFF', outletIds: [usn()] } }).ok);
+  const st = g.post({ action: 'login', data: { username: 'usha2', password: 'pass1' } });
+  assert(st.ok, JSON.stringify(st));
+  assert.strictEqual(g.post({ action: 'buildImprestSheet', token: st.data.token, data: { outletId: 'ALL', month } }).code, 'FORBIDDEN');
+  assert.strictEqual(g.post({ action: 'imprest', token: st.data.token, data: { outletId: imp.id, month } }).code, 'FORBIDDEN');
+  assert(g.post({ action: 'imprest', token: st.data.token, data: { outletId: usn(), month } }).ok);
+  assert.strictEqual(g.post({ action: 'imprest', token: A(), data: { outletId: imp.id, month: '2026-13' } }).code, 'VALIDATION');
+
+  const b = g.post({ action: 'buildImprestSheet', token: A(), data: { outletId: 'ALL', month } });
+  assert(b.ok, JSON.stringify(b));
+  assert(b.data.sheets.indexOf('IMP ' + month) !== -1, b.data.sheets.join());
+  assert(/BOOK1#gid=\d+$/.test(b.data.url), b.data.url);
+  const book = g.__state.books.BOOK1;
+  assert(!book.getSheetByName('Sheet1'));
+  const rows = book.getSheetByName('IMP ' + month).rows;
+  const total = rows.find((x) => x[0] === 'TOTAL');
+  assert.deepStrictEqual(total.slice(5, 9), [1000, 300, 19700, 500]);
+  assert.strictEqual(rows[4][8], 'MILK');
+  assert.strictEqual(rows.find((x) => /^To reimburse/.test(x[0]))[7], 300);
+
+  // Building again rewrites the tab instead of adding rows; daily refresh reuses the same file.
+  g.post({ action: 'buildImprestSheet', token: A(), data: { outletId: imp.id, month } });
+  assert.strictEqual(book.getSheetByName('IMP ' + month).rows.length, rows.length);
+  g.refreshImprestSheets();
+  assert.strictEqual(Object.keys(g.__state.books).length, 2);
+});
+
 console.log('\n' + pass + ' backend checks passed');

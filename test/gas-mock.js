@@ -7,11 +7,17 @@ const crypto = require('crypto');
 const fs = require('fs');
 const vm = require('vm');
 
+let sheetSeq = 0;
 function makeSheet(name) {
   const rows = [];
+  const id = ++sheetSeq;
   const sh = {
     name, rows,
     getName: () => name,
+    getSheetId: () => id,
+    clear() { rows.length = 0; return sh; },
+    setColumnWidth() { return sh; },
+    setColumnWidths() { return sh; },
     getLastRow: () => rows.length,
     getLastColumn: () => rows.reduce((m, r) => Math.max(m, r.length), 0),
     getMaxRows: () => 1000,
@@ -39,6 +45,10 @@ function makeSheet(name) {
           return rng;
         },
         setFontWeight() { return rng; },
+        setFontSize() { return rng; },
+        setFontColor() { return rng; },
+        setBackground() { return rng; },
+        setWrap() { return rng; },
         setNumberFormat() { return rng; }
       };
       return rng;
@@ -47,11 +57,11 @@ function makeSheet(name) {
   return sh;
 }
 
-function makeSpreadsheet() {
+function makeSpreadsheet(id) {
   const sheets = [makeSheet('Sheet1')];
   const ss = {
-    getId: () => 'DB123',
-    getUrl: () => 'https://docs.google.com/spreadsheets/d/DB123',
+    getId: () => id,
+    getUrl: () => 'https://docs.google.com/spreadsheets/d/' + id,
     getSheetByName: (n) => sheets.find((s) => s.name === n) || null,
     insertSheet: (n) => { const s = makeSheet(n); sheets.push(s); return s; },
     getSheets: () => sheets.slice(),
@@ -68,7 +78,7 @@ function createContext(opts) {
   const files = [];
   const mails = [];
   const triggers = [];
-  let ss = null;
+  const books = {};
 
   function folder(name, path) {
     const kids = {};
@@ -106,8 +116,8 @@ function createContext(opts) {
     }) },
     LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
     SpreadsheetApp: {
-      create: () => { ss = makeSpreadsheet(); return ss; },
-      openById: () => ss,
+      create: () => { const id = Object.keys(books).length ? 'BOOK' + Object.keys(books).length : 'DB123'; books[id] = makeSpreadsheet(id); return books[id]; },
+      openById: (id) => { if (!books[id]) throw new Error('No spreadsheet ' + id); return books[id]; },
       flush() {}
     },
     DriveApp: {
@@ -160,7 +170,7 @@ function createContext(opts) {
   let code = fs.readFileSync(opts.codePath, 'utf8');
   if (opts.seed) code = code.replace('var FIRST_RUN_OUTLETS = [];', 'var FIRST_RUN_OUTLETS = ' + JSON.stringify(opts.seed) + ';');
   vm.runInContext(code, ctx, { filename: 'Code.gs' });
-  ctx.__state = { props, files, mails, triggers, getSS: () => ss };
+  ctx.__state = { props, files, mails, triggers, getSS: () => books.DB123, books };
   ctx.post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(body) } }).content);
   return ctx;
 }

@@ -2,9 +2,9 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.0.0';
+  var APP_VERSION = '1.1.0';
   var $app = document.getElementById('app');
-  var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null };
+  var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
   // ───────────── helpers ─────────────
 
@@ -76,6 +76,35 @@
     btn.disabled = on;
     if (on) { btn.dataset.label = btn.textContent; btn.textContent = label || 'Please wait…'; }
     else if (btn.dataset.label) btn.textContent = btn.dataset.label;
+  }
+  function isStandalone() {
+    return (window.matchMedia && matchMedia('(display-mode: standalone)').matches) || navigator.standalone === true;
+  }
+  /** Card that puts the app on the home screen as a real app (opens full-screen, not in the browser). */
+  function installCard() {
+    if (isStandalone()) return '';
+    var ua = navigator.userAgent;
+    var body;
+    if (state.installPrompt) {
+      body = '<p class="muted">Opens full-screen like a normal app and works offline.</p><button class="btn accent" id="installNow">⬇ Install Outlet CMS</button>';
+    } else if (/iphone|ipad/i.test(ua)) {
+      body = '<p class="muted">In Safari tap <b>Share ⎋</b>, then <b>Add to Home Screen</b>.</p>';
+    } else if (/android/i.test(ua)) {
+      body = '<p class="muted">In Chrome tap <b>⋮</b> (top right), then <b>Install app</b>. ' +
+        'If you added it before from an old link and it opens in the browser, delete that icon and install again from here.</p>';
+    } else {
+      return '';
+    }
+    return '<div class="card install"><h2>📲 Install the app</h2>' + body + '</div>';
+  }
+  function bindInstall() {
+    var b = document.getElementById('installNow');
+    if (b) b.onclick = function () {
+      var p = state.installPrompt;
+      if (!p) return;
+      p.prompt();
+      p.userChoice.then(function (c) { if (c.outcome === 'accepted') { state.installPrompt = null; rerenderIfLive(); } });
+    };
   }
   function apiError(err) {
     if (err instanceof OM.api.ApiError && err.code === 'AUTH') { logout(true); return; }
@@ -181,12 +210,19 @@
       if (s.failed) toast(s.failed + ' could not be saved — open Uploads to fix', true);
       return s;
     }).catch(function (e) { toast('Upload error: ' + e.message, true); })
-      .then(function (s) { return refreshCounts().then(function () { rerenderIfLive(); return s; }); });
+      .then(function (s) {
+        return refreshCounts().then(function () {
+          rerenderIfLive();
+          // Balance changes once an entry reaches the server: refresh the open Imprest screen.
+          if (s && s.sent && /^#\/imprest/.test(location.hash)) viewImprest();
+          return s;
+        });
+      });
   }
 
   function rerenderIfLive() {
     var r = location.hash.replace('#/', '').split('/')[0] || 'home';
-    if (r === 'home' || r === 'uploads') render();
+    if (r === 'home' || r === 'uploads' || r === 'more') render();
   }
 
   // ───────────── auth ─────────────
@@ -279,8 +315,10 @@
         '<a class="big" href="#/new/voucher"><span class="ic">🧾</span><b>Petty voucher</b><span>Expense paid from imprest</span></a>' +
         '<a class="big" href="#/new/dueBill"><span class="ic">📌</span><b>Due bill</b><span>Bill to pay later</span></a>' +
         '<a class="big" href="#/new/dailyCash"><span class="ic">💰</span><b>Daily cash</b><span>Banking & deposit</span></a>' +
+        '<a class="big" href="#/new/reimburse"><span class="ic">🔁</span><b>Imprest received</b><span>Top-up / reimbursement</span></a>' +
+        '<a class="big" href="#/imprest"><span class="ic">📒</span><b>Imprest</b><span>Balance & register</span></a>' +
         '<a class="big" href="#/history"><span class="ic">📊</span><b>History</b><span>Entries & due list</span></a>' +
-        '</div>' +
+        '</div>' + installCard() +
         '<div class="card" style="margin-top:12px"><h2>Uploads</h2>' +
         '<div class="stat"><span>Status</span>' + syncLine + '</div>' +
         '<div class="stat"><span>Last upload check</span><span class="muted">' + esc(sync ? ago(sync.at) : 'never') + '</span></div>' +
@@ -290,6 +328,7 @@
         '<div class="stat"><span>Vouchers</span><b>' + vToday.length + '</b></div>' +
         '<div class="stat"><span>Voucher total</span><b>' + inr(total) + '</b></div></div>';
       bindOutletPicker();
+      bindInstall();
       var b = document.getElementById('syncNow');
       if (b) b.onclick = function () { busy(b, true, 'Uploading…'); kickSync(true); };
     });
@@ -300,7 +339,8 @@
   var FORMS = {
     voucher: { title: 'Petty voucher', photos: [['voucher', 'Voucher (photo or PDF)', true], ['bill', 'Bill (photo or PDF, if any)', false]] },
     dueBill: { title: 'Due bill', photos: [['bill', 'Bill (photo or PDF)', false]] },
-    dailyCash: { title: 'Daily cash', photos: [] }
+    dailyCash: { title: 'Daily cash', photos: [] },
+    reimburse: { title: 'Imprest received', photos: [['proof', 'Proof (photo or PDF, optional)', false]] }
   };
 
   function vendorField() {
@@ -331,6 +371,15 @@
         '<label for="amount">Amount (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
         '<label for="billNo">Bill no.</label><input id="billNo">' +
         '<label for="note">Note</label><textarea id="note"></textarea>';
+    } else if (type === 'reimburse') {
+      var pre = state.reimbursePrefill && state.reimbursePrefill.outletId === o.id ? state.reimbursePrefill.amount : '';
+      var modes = (state.boot.reimburseModes || ['Cash', 'Bank transfer', 'UPI', 'Cheque']);
+      body += '<p class="muted">Money received to refill this outlet\'s imprest (usually equal to what was spent).</p>' +
+        '<label for="amount">Amount received (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required value="' + esc(pre > 0 ? pre : '') + '">' +
+        '<div class="row"><div><label for="mode">Received as</label><select id="mode">' +
+        modes.map(function (m) { return '<option>' + esc(m) + '</option>'; }).join('') + '</select></div>' +
+        '<div><label for="refNo">Ref / UTR no.</label><input id="refNo"></div></div>' +
+        '<label for="note">Note</label><textarea id="note" placeholder="e.g. Reimbursement for 1–15 Dec"></textarea>';
     } else {
       body += '<label for="cashAdded">Daily cash added for banking (₹)</label><input id="cashAdded" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
         '<label for="cashCollected">Cash collected (₹)</label><input id="cashCollected" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
@@ -365,7 +414,7 @@
       if (payload.date > today()) errors.push('Date cannot be in the future.');
 
       var newVendor = '';
-      if (type !== 'dailyCash') {
+      if (type === 'voucher' || type === 'dueBill') {
         payload.vendor = vSel.value === '__new' ? val('vendorNew') : vSel.value;
         if (vSel.value === '__new') newVendor = payload.vendor;
         if (!payload.vendor) errors.push('Pick or type a vendor.');
@@ -382,6 +431,12 @@
       } else if (type === 'dueBill') {
         payload.billNo = val('billNo');
         payload.note = val('note');
+      } else if (type === 'reimburse') {
+        payload.amount = val('amount');
+        payload.mode = val('mode');
+        payload.refNo = val('refNo');
+        payload.note = val('note');
+        if (!(Number(payload.amount) > 0)) errors.push('Enter an amount more than 0.');
       } else {
         payload.cashAdded = val('cashAdded') || '0';
         payload.cashCollected = val('cashCollected') || '0';
@@ -402,7 +457,8 @@
             state.boot.lists = lists; OM.db.put('kv', state.boot, 'boot');
           }).catch(function () { /* vendor is saved on the entry itself; list update can wait */ });
         }
-        location.hash = '#/home';
+        if (type === 'reimburse') state.reimbursePrefill = null;
+        location.hash = type === 'reimburse' ? '#/imprest' : '#/home';
         return refreshCounts().then(function () { render(); kickSync(false); });
       }).catch(function (e) {
         busy(btn, false);
@@ -413,7 +469,7 @@
 
   // ───────────── uploads (outbox) ─────────────
 
-  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash' };
+  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash', reimburse: 'Imprest received' };
 
   function viewUploads() {
     OM.db.all('outbox').then(function (items) {
@@ -539,18 +595,97 @@
     });
   }
 
+  // ───────────── imprest ─────────────
+
+  function viewImprest() {
+    var o = outlet();
+    if (!o) { location.hash = '#/home'; return; }
+    var month = state.impMonth || today().slice(0, 7);
+    var key = 'imprest_' + o.id + '_' + month;
+    $app.innerHTML = header('Imprest', { outletPicker: true }) +
+      '<div class="card"><label for="impMonth">Month</label><input id="impMonth" type="month" value="' + esc(month) + '" max="' + today().slice(0, 7) + '">' +
+      '<a class="btn accent" href="#/new/reimburse" id="impAdd">🔁 Record imprest received</a></div>' +
+      '<div id="imp"><div class="empty">Loading…</div></div>';
+    bindOutletPicker();
+    document.getElementById('impMonth').onchange = function (ev) {
+      if (/^\d{4}-\d{2}$/.test(ev.target.value)) { state.impMonth = ev.target.value; viewImprest(); }
+    };
+    OM.db.get('cache', key).then(function (cached) {
+      if (cached) drawImprest(cached, true);
+      return OM.api.call('imprest', { outletId: o.id, month: month }).then(function (data) {
+        data.fetchedAt = nowIso();
+        return OM.db.put('cache', data, key).then(function () {
+          if (outlet() && outlet().id === o.id && (state.impMonth || today().slice(0, 7)) === month) drawImprest(data, false);
+        });
+      }).catch(function (e) {
+        if (e instanceof OM.api.ApiError && e.code === 'AUTH') return logout(true);
+        if (!cached) document.getElementById('imp').innerHTML = '<div class="card empty">' + esc(e.message) + '<br>Imprest needs internet the first time.</div>';
+        else toast('Showing saved copy — ' + e.message, true);
+      });
+    });
+  }
+
+  function drawImprest(L, stale) {
+    var el = document.getElementById('imp');
+    if (!el) return;
+    var thisMonth = L.month === today().slice(0, 7);
+    state.reimbursePrefill = thisMonth ? { outletId: L.outletId, amount: L.toReimburse } : null;
+    var setupHint = !L.imprestAmount ? '<div class="banner">Imprest amount for this outlet is ₹0. ' +
+      (isAdmin() ? 'Set it in <a href="#/admin/outlets/' + esc(L.outletId) + '">More → Outlets</a> (e.g. 20000).' : 'Ask your admin to set it.') + '</div>' : '';
+    var cats = Object.keys(L.byCategory).sort(function (a, b) { return L.byCategory[b] - L.byCategory[a]; });
+    var lines = L.lines.slice().reverse().map(function (l) {
+      var isIn = l.kind === 'IN';
+      var notImprest = !isIn && !l.spent;
+      return '<div class="item"><div class="main"><b>' + esc(l.party) + (l.category ? ' · ' + esc(l.category) : '') + '</b>' +
+        '<div class="sub">' + esc(l.date) + ' · ' + esc(l.ref) + (l.desc ? ' · ' + esc(l.desc) : '') + '</div>' +
+        '<div class="sub">' + (notImprest ? '<span class="pill">' + esc(l.mode) + ' · not from imprest</span> · ' : '') +
+        'Balance ' + inr(l.balance) + (l.url ? ' · <a target="_blank" rel="noopener" href="' + esc(l.url) + '">' + (isIn ? 'proof' : 'voucher') + '</a>' : '') + '</div></div>' +
+        '<div class="amt" style="color:' + (isIn ? 'var(--ok)' : notImprest ? 'var(--muted)' : 'inherit') + '">' + (isIn ? '+' : '−') + inr(l.amount) + '</div></div>';
+    }).join('');
+    var tools = isManager() ? '<div class="card"><h2>Imprest register (Google Sheet)</h2>' +
+      '<p class="muted">Date-wise register with expense heads, like the paper register. Updated automatically every morning.</p>' +
+      '<button class="btn light" data-build="' + esc(L.outletId) + '">📄 Open sheet — ' + esc(L.outletName) + '</button>' +
+      (isAdmin() || activeOutlets().length > 1 ? '<button class="btn light" data-build="ALL">📚 Build for all outlets</button>' : '') +
+      '<div id="buildMsg" class="muted"></div></div>' : '';
+    el.innerHTML = setupHint +
+      '<div class="card"><h2>' + esc(L.monthLabel) + '</h2>' +
+      '<div class="stat"><span>Imprest amount (fixed)</span><span>' + inr(L.imprestAmount) + '</span></div>' +
+      '<div class="stat"><span>Opening balance</span><span>' + inr(L.opening) + '</span></div>' +
+      '<div class="stat"><span>Received (reimbursed)</span><span style="color:var(--ok)">+' + inr(L.received) + '</span></div>' +
+      '<div class="stat"><span>Spent from imprest</span><span>−' + inr(L.spent) + '</span></div>' +
+      '<div class="stat"><span>' + (thisMonth ? 'Cash in hand now' : 'Closing balance') + '</span><b>' + inr(L.closing) + '</b></div>' +
+      (L.toReimburse >= 0
+        ? '<div class="stat"><span>To reimburse</span><b style="color:' + (L.toReimburse > 0 ? 'var(--warn)' : 'var(--ok)') + '">' + inr(L.toReimburse) + '</b></div>'
+        : '<div class="stat"><span>Extra received (more than imprest)</span><b style="color:var(--bad)">' + inr(-L.toReimburse) + '</b></div>') +
+      (L.otherPaid ? '<div class="stat"><span class="muted">Paid by UPI etc. (not from imprest)</span><span class="muted">' + inr(L.otherPaid) + '</span></div>' : '') +
+      '</div>' +
+      '<div class="card"><h2>Expense heads</h2>' + (cats.length ? cats.map(function (c) {
+        return '<div class="stat"><span>' + esc(c) + '</span><span>' + inr(L.byCategory[c]) + '</span></div>';
+      }).join('') : '<div class="empty">No expenses this month</div>') + '</div>' +
+      '<div class="card list"><h2>Register</h2>' + (lines || '<div class="empty">No entries this month</div>') + '</div>' + tools +
+      '<p class="muted center">' + (stale ? 'Saved copy · refreshing…' : 'Updated ' + ago(L.fetchedAt)) + '</p>';
+    el.querySelectorAll('[data-build]').forEach(function (b) {
+      b.onclick = function () {
+        var win = window.open('', '_blank');   // open now, while the tap still counts, so the browser allows it
+        busy(b, true, 'Building sheet…');
+        OM.api.call('buildImprestSheet', { outletId: b.dataset.build, month: L.month }).then(function (r) {
+          busy(b, false);
+          document.getElementById('buildMsg').innerHTML = 'Ready: <a target="_blank" rel="noopener" href="' + esc(r.url) + '">open imprest register</a> (' + esc(r.sheets.join(', ')) + ')';
+          if (win) win.location = r.url;
+        }).catch(function (e) { if (win) win.close(); busy(b, false); apiError(e); });
+      };
+    });
+  }
+
   // ───────────── more / account ─────────────
 
   function viewMore() {
     var u = state.boot.user;
-    var installBtn = state.installPrompt ? '<button class="btn accent" id="install">⬇ Install app on this phone</button>' : '';
-    var ios = /iphone|ipad/i.test(navigator.userAgent) && !navigator.standalone
-      ? '<p class="muted">iPhone: tap Share ⎋ then “Add to Home Screen” to install.</p>' : '';
     $app.innerHTML = header('More', { sub: false }) +
       '<div class="card"><h2>Account</h2><div class="stat"><span>' + esc(u.name) + '</span><span class="pill">' + esc(u.role) + '</span></div>' +
       '<div class="stat"><span>Username</span><span>' + esc(u.username) + '</span></div>' +
       '<a class="btn light" href="#/reports">✉ Email reports' + (u.reportFrequency && u.reportFrequency !== 'OFF' ? ' · ' + esc(u.reportFrequency.toLowerCase()) : '') + '</a>' +
-      '<a class="btn light" href="#/password">Change password</a>' + installBtn + ios + '</div>' +
+      '<a class="btn light" href="#/password">Change password</a></div>' + installCard() +
       (isAdmin() ? '<div class="card"><h2>Admin</h2>' +
         '<a class="btn light" href="#/admin/outlets">🏪 Outlets</a>' +
         '<a class="btn light" href="#/admin/users">👤 Users & logins</a>' +
@@ -564,8 +699,7 @@
       busy(ev.target, true, 'Refreshing…');
       refreshBoot().then(function () { toast('Updated ✓'); render(); });
     };
-    var ib = document.getElementById('install');
-    if (ib) ib.onclick = function () { state.installPrompt.prompt(); state.installPrompt = null; };
+    bindInstall();
   }
 
   function viewPassword() {
@@ -625,7 +759,8 @@
         '<form class="card" id="of"><label>Outlet name *</label><input id="oname" required value="' + esc(o.name) + '" placeholder="e.g. New Palasia">' +
         '<label>Short code * (2–6 letters, used in voucher numbers)</label><input id="ocode" required value="' + esc(o.code) + '" placeholder="e.g. NPL" style="text-transform:uppercase">' +
         '<label>Area / city</label><input id="oarea" value="' + esc(o.area) + '" placeholder="e.g. Indore, MP">' +
-        '<label>Opening imprest (₹)</label><input id="oimp" type="number" step="0.01" value="' + esc(o.openingImprest) + '">' +
+        '<label>Imprest amount (₹) — fixed float this outlet holds, e.g. 20000</label><input id="oimp" type="number" step="0.01" min="0" value="' + esc(o.openingImprest) + '">' +
+        '<p class="muted">Expenses are paid from this amount; each reimbursement refills it back to this amount.</p>' +
         '<label class="check"><input type="checkbox" id="oact"' + (o.active ? ' checked' : '') + '> Active</label>' +
         '<div id="oErr" class="err"></div><button class="btn accent">Save outlet</button>' +
         (o.id ? '<button type="button" class="btn danger" id="odel">Delete outlet</button>' : '') + '</form>';
@@ -651,7 +786,7 @@
     }
     $app.innerHTML = header('Outlets', { back: '#/more', sub: false }) +
       '<div class="card list">' + (outlets.length ? outlets.map(function (x) {
-        return '<div class="item"><div class="main"><b>' + esc(x.name) + '</b><div class="sub">' + esc(x.code) + ' · ' + esc(x.area || '—') +
+        return '<div class="item"><div class="main"><b>' + esc(x.name) + '</b><div class="sub">' + esc(x.code) + ' · ' + esc(x.area || '—') + ' · Imprest ' + inr(x.openingImprest) +
           (x.active ? '' : ' · <span class="pill bad">Inactive</span>') + '</div></div><a class="btn sm light" href="#/admin/outlets/' + esc(x.id) + '">Edit</a></div>';
       }).join('') : '<div class="empty">No outlets yet</div>') + '</div>' +
       '<a class="btn accent" href="#/admin/outlets/new">+ Add outlet</a>';
@@ -786,6 +921,7 @@
       if (r === 'new' && FORMS[parts[1]]) return viewForm(parts[1]);
       if (r === 'uploads') return viewUploads();
       if (r === 'history') return viewHistory();
+      if (r === 'imprest') return viewImprest();
       if (r === 'more') return viewMore();
       if (r === 'password') return viewPassword();
       if (r === 'reports') return viewReports();
@@ -847,7 +983,8 @@
     window.addEventListener('online', function () { netBanner(); kickSync(true); });
     window.addEventListener('offline', netBanner);
     document.addEventListener('visibilitychange', function () { if (!document.hidden && navigator.onLine) kickSync(false); });
-    window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); state.installPrompt = e; });
+    window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); state.installPrompt = e; rerenderIfLive(); });
+    window.addEventListener('appinstalled', function () { state.installPrompt = null; toast('Installed ✓ Open it from your home screen'); rerenderIfLive(); });
     setInterval(function () { if (navigator.onLine) kickSync(false); }, 60000);
     netBanner();
   }

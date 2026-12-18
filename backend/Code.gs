@@ -47,13 +47,15 @@ var SCHEMA = {
                'Status', 'Paid_On', 'Paid_By'],
   Daily_Cash: ['Entry_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Cash_Added_For_Banking',
                'Cash_Collected', 'Deposit', 'Remarks', 'Submitted_By', 'Created_On_Device', 'Synced_At'],
+  Imprest_Reimbursements: ['Reimb_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Amount_INR', 'Mode',
+               'Ref_No', 'Note', 'Proof_URL', 'Submitted_By', 'Created_On_Device', 'Synced_At'],
   Settings:   ['Key', 'Value'],
   Logs:       ['Timestamp', 'Level', 'Action', 'User', 'Message', 'Details']
 };
 
 // Columns kept as plain text so Sheets never turns "2026-12-07" or "00123" into something else.
 var TEXT_COLUMNS = ['Outlet_ID', 'Outlet_Code', 'User_ID', 'Username', 'Outlet_IDs', 'Value', 'Voucher_ID',
-  'Client_ID', 'Date', 'Bill_Ref_No', 'Bill_ID', 'Bill_No', 'Entry_ID', 'Key', 'Created_On_Device',
+  'Client_ID', 'Date', 'Bill_Ref_No', 'Bill_ID', 'Bill_No', 'Entry_ID', 'Reimb_ID', 'Ref_No', 'Key', 'Created_On_Device',
   'Synced_At', 'Paid_On', 'Created_At', 'Last_Login', 'Timestamp', 'Last_Report_Sent'];
 
 var DEFAULT_LISTS = {
@@ -61,6 +63,12 @@ var DEFAULT_LISTS = {
              'Transport', 'Staff Advance', 'Misc.'],
   PAYMENT_MODE: ['Imprest Cash', 'UPI']
 };
+
+/** Ways head office can top up (reimburse) an outlet's imprest. */
+var REIMBURSE_MODES = ['Cash', 'Bank transfer', 'UPI', 'Cheque'];
+
+/** A voucher with one of these payment modes is paid out of the imprest (reduces the balance). */
+var IMPREST_PAYMENT_MODES = ['', 'Imprest Cash'];
 
 // ───────────────────────── errors ─────────────────────────
 
@@ -123,6 +131,9 @@ var ACTIONS = {
   submitVoucher:    { fn: submitVoucher_ },
   submitDueBill:    { fn: submitDueBill_ },
   submitDailyCash:  { fn: submitDailyCash_ },
+  submitReimbursement: { fn: submitReimbursement_ },
+  imprest:          { fn: imprest_ },
+  buildImprestSheet: { fn: buildImprestSheet_, roles: ['ADMIN', 'MANAGER'] },
   history:          { fn: history_ },
   markDuePaid:      { fn: markDuePaid_, roles: ['ADMIN', 'MANAGER'] },
   addListValue:     { fn: addListValue_, roles: ['ADMIN', 'MANAGER'] },
@@ -428,6 +439,7 @@ function bootstrap_(d, user) {
     outlets: outlets,
     lists: lists,
     settings: settings,
+    reimburseModes: REIMBURSE_MODES,
     serverTime: nowStamp_()
   };
 }
@@ -485,6 +497,17 @@ function submitDailyCash_(d, user) {
       Deposit: requireNumber_(d.deposit, 'Deposit'), Remarks: clean_(d.remarks)
     };
   }, {});
+}
+
+function submitReimbursement_(d, user) {
+  return saveRecord_('Imprest_Reimbursements', 'RMB', d, user, function () {
+    var mode = clean_(d.mode) || 'Cash';
+    if (REIMBURSE_MODES.indexOf(mode) === -1) fail_('VALIDATION', 'Pick how the imprest was received.');
+    return {
+      Date: requireDate_(d.date), Amount_INR: requireAmount_(d.amount), Mode: mode,
+      Ref_No: clean_(d.refNo), Note: clean_(d.note)
+    };
+  }, { proof: 'Proof_URL' });
 }
 
 /**
@@ -792,7 +815,7 @@ function deleteOutlet_(d, user) {
   try {
     var outlet = readAll_('Outlets').filter(function (o) { return String(o.Outlet_ID) === String(d.id); })[0];
     if (!outlet) fail_('VALIDATION', 'Outlet not found.');
-    var used = ['Vouchers', 'Due_Bills', 'Daily_Cash'].some(function (n) {
+    var used = ['Vouchers', 'Due_Bills', 'Daily_Cash', 'Imprest_Reimbursements'].some(function (n) {
       return readAll_(n).some(function (r) { return String(r.Outlet_ID) === String(d.id); });
     });
     if (used) fail_('VALIDATION', outlet.Outlet_Name + ' has saved entries, so it cannot be deleted. Untick "Active" to close it instead — its history stays.');
@@ -807,6 +830,232 @@ function deleteOutlet_(d, user) {
     lock.releaseLock();
   }
   return bootstrap_({}, user);
+}
+
+// ───────────────────────── imprest ─────────────────────────
+
+function isImprestPaid_(v) { return IMPREST_PAYMENT_MODES.indexOf(String(v.Payment_Mode || '')) !== -1; }
+
+function round2_(n) { return Math.round(n * 100) / 100; }
+
+/** "2026-12" (or today's month when empty). */
+function monthOf_(m) {
+  var s = clean_(m) || fmtDate_(new Date()).slice(0, 7);
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(s)) fail_('VALIDATION', 'Month must look like 2026-12.');
+  return s;
+}
+
+function nextMonth_(m) {
+  var y = Number(m.slice(0, 4)), mo = Number(m.slice(5, 7)) + 1;
+  if (mo === 13) { y++; mo = 1; }
+  return y + '-' + ('0' + mo).slice(-2);
+}
+
+function prevMonth_(m) {
+  var y = Number(m.slice(0, 4)), mo = Number(m.slice(5, 7)) - 1;
+  if (mo === 0) { y--; mo = 12; }
+  return y + '-' + ('0' + mo).slice(-2);
+}
+
+var MONTH_NAMES_ = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September',
+  'October', 'November', 'December'];
+function monthLabel_(m) { return MONTH_NAMES_[Number(m.slice(5, 7)) - 1] + ' ' + m.slice(0, 4); }
+
+/**
+ * Imprest ledger of one outlet for one month.
+ *   opening  = outlet's opening imprest + every top-up before the month − every imprest-paid voucher before it
+ *   received = top-ups (reimbursements) in the month
+ *   spent    = vouchers in the month paid from imprest cash
+ *   closing  = opening + received − spent
+ *   toReimburse = imprest amount (the fixed float, e.g. 20,000) − closing: what head office pays back to refill it
+ * Vouchers paid another way (UPI etc.) are listed and counted by category, but do not touch the balance.
+ */
+function imprestLedger_(outlet, month, data) {
+  var id = String(outlet.Outlet_ID);
+  var start = month + '-01', end = nextMonth_(month) + '-01';
+  var opening = Number(outlet.Opening_Imprest) || 0;
+  var lines = [];
+  data.reimb.forEach(function (r) {
+    if (String(r.Outlet_ID) !== id) return;
+    var amt = Number(r.Amount_INR) || 0, date = String(r.Date);
+    if (date < start) { opening += amt; return; }
+    if (date >= end) return;
+    lines.push({ date: date, kind: 'IN', ref: String(r.Reimb_ID), party: 'Imprest received', category: '',
+                 desc: [r.Mode, r.Ref_No, r.Note].filter(String).join(' · '), mode: String(r.Mode),
+                 received: amt, spent: 0, amount: amt, url: String(r.Proof_URL || '') });
+  });
+  data.vouchers.forEach(function (v) {
+    if (String(v.Outlet_ID) !== id) return;
+    var amt = Number(v.Amount_INR) || 0, date = String(v.Date), fromImprest = isImprestPaid_(v);
+    if (date < start) { if (fromImprest) opening -= amt; return; }
+    if (date >= end) return;
+    lines.push({ date: date, kind: 'OUT', ref: String(v.Voucher_ID), party: String(v.Vendor_Name),
+                 category: String(v.Category || ''), desc: String(v.Description || ''),
+                 mode: String(v.Payment_Mode || 'Imprest Cash'), received: 0, spent: fromImprest ? amt : 0,
+                 amount: amt, url: String(v.Voucher_Photo_URL || '') });
+  });
+  lines.sort(function (a, b) {
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    if (a.kind !== b.kind) return a.kind === 'IN' ? -1 : 1;      // money in first on the same day
+    return a.ref < b.ref ? -1 : a.ref > b.ref ? 1 : 0;
+  });
+  var bal = opening, received = 0, spent = 0, otherPaid = 0, byCategory = {};
+  lines.forEach(function (l) {
+    bal += l.received - l.spent;
+    l.balance = round2_(bal);
+    received += l.received;
+    spent += l.spent;
+    if (l.kind === 'OUT') {
+      if (!l.spent) otherPaid += l.amount;
+      var c = l.category || 'Uncategorised';
+      byCategory[c] = round2_((byCategory[c] || 0) + l.amount);
+    }
+  });
+  return {
+    outletId: id, outletName: String(outlet.Outlet_Name), outletCode: String(outlet.Outlet_Code),
+    area: String(outlet.Area || ''), month: month, monthLabel: monthLabel_(month),
+    imprestAmount: round2_(Number(outlet.Opening_Imprest) || 0),
+    toReimburse: round2_((Number(outlet.Opening_Imprest) || 0) - bal),
+    opening: round2_(opening), received: round2_(received), spent: round2_(spent),
+    otherPaid: round2_(otherPaid), closing: round2_(bal), lines: lines, byCategory: byCategory
+  };
+}
+
+function imprestData_() {
+  return { vouchers: readAll_('Vouchers'), reimb: readAll_('Imprest_Reimbursements') };
+}
+
+/** App: one outlet's imprest for a month. */
+function imprest_(d, user) {
+  var outlet = requireOutletForRead_(user, d.outletId);
+  return imprestLedger_(outlet, monthOf_(d.month), imprestData_());
+}
+
+// ── imprest register spreadsheet (one tab per outlet per month, like the paper register) ──
+
+function imprestBook_() {
+  var props = PropertiesService.getScriptProperties();
+  var id = props.getProperty('IMPREST_BOOK_ID');
+  if (id) {
+    try {
+      return SpreadsheetApp.openById(id);
+    } catch (e) {
+      log_('WARN', 'imprestSheets', '', 'Imprest register file ' + id + ' could not be opened (deleted?). Making a new one.', String(e));
+    }
+  }
+  var book = SpreadsheetApp.create(APP_NAME + ' — Imprest Registers');
+  props.setProperty('IMPREST_BOOK_ID', book.getId());
+  return book;
+}
+
+function companyName_() {
+  var row = readAll_('Settings').filter(function (s) { return s.Key === 'Company_Name'; })[0];
+  return row && String(row.Value) ? String(row.Value) : '';
+}
+
+/** Writes (or rewrites) the tab "<CODE> <yyyy-MM>" for one ledger. Returns the sheet. */
+function writeImprestSheet_(book, L, company) {
+  var name = L.outletCode + ' ' + L.month;
+  var sh = book.getSheetByName(name) || book.insertSheet(name);
+  sh.clear();
+  var cats = Object.keys(L.byCategory).sort();
+  var head = ['Date', 'Voucher / Ref no.', 'Vendor / Received', 'Description', 'Paid by',
+              'Imprest received', 'Expense from imprest', 'Imprest balance']
+    .concat(cats.map(function (c) { return c.toUpperCase(); })).concat(['Photo / proof']);
+  var W = head.length;
+  var NUM_FROM = 6;                                   // first money column (1-based)
+  function pad(a) { while (a.length < W) a.push(''); return a.slice(0, W); }
+
+  var rows = [];
+  rows.push(pad([(company ? company.toUpperCase() + ' — ' : '') + 'PETTY EXPENSE & IMPREST REGISTER']));
+  rows.push(pad(['Branch', L.outletName, '', 'Area', L.area, '', 'Month', L.monthLabel]));
+  rows.push(pad(['Imprest amount (fixed)', '', '', '', '', '', '', L.imprestAmount]));
+  rows.push(pad(['Opening imprest balance', '', '', '', '', '', '', L.opening]));
+  rows.push(head);
+  var firstData = rows.length + 1;
+  rows.push(pad(['', '', 'Opening balance', '', '', '', '', L.opening]));
+  L.lines.forEach(function (l) {
+    var r = [l.date, l.ref, l.party, l.desc, l.kind === 'IN' ? '' : l.mode,
+             l.received || '', l.spent || '', l.balance];
+    cats.forEach(function (c) { r.push(l.kind === 'OUT' && (l.category || 'Uncategorised') === c ? l.amount : ''); });
+    r.push(l.url);
+    rows.push(pad(r));
+  });
+  var totalRow = rows.length + 1;
+  var tot = ['TOTAL', '', '', '', '', L.received, L.spent, L.closing];
+  cats.forEach(function (c) { tot.push(L.byCategory[c]); });
+  rows.push(pad(tot));
+  rows.push(pad([]));
+  rows.push(pad(['Closing imprest balance', '', '', '', '', '', '', L.closing]));
+  rows.push(pad(['To reimburse (imprest amount − closing balance)', '', '', '', '', '', '', L.toReimburse]));
+  rows.push(pad(['Paid by other modes (UPI etc. — not from imprest)', '', '', '', '', '', '', L.otherPaid]));
+  rows.push(pad([]));
+  rows.push(pad(['Prepared by', '', '', 'Checked by', '', '', 'Approved by']));
+  rows.push(pad(['Generated ' + nowStamp_() + ' by ' + APP_NAME]));
+
+  // Text first so Sheets never turns dates or "54460" into something else.
+  sh.getRange(1, 1, rows.length, 2).setNumberFormat('@');
+  sh.getRange(1, 1, rows.length, W).setValues(rows);
+  sh.getRange(firstData, NUM_FROM, totalRow - firstData + 1, W - NUM_FROM).setNumberFormat('#,##0.00');
+  sh.getRange(3, 8, 2, 1).setNumberFormat('#,##0.00');
+  sh.getRange(totalRow + 2, 8, 3, 1).setNumberFormat('#,##0.00');
+  sh.getRange(1, 1).setFontWeight('bold').setFontSize(14);
+  sh.getRange(2, 1, 3, W).setFontWeight('bold');
+  sh.getRange(5, 1, 1, W).setFontWeight('bold').setBackground('#0f172a').setFontColor('#ffffff').setWrap(true);
+  sh.getRange(totalRow, 1, 1, W).setFontWeight('bold').setBackground('#fde68a');
+  sh.getRange(totalRow + 2, 1, 2, W).setFontWeight('bold');
+  sh.setFrozenRows(5);
+  sh.setColumnWidths(1, 2, 110);
+  sh.setColumnWidth(3, 170);
+  sh.setColumnWidth(4, 200);
+  sh.setColumnWidths(5, W - 5, 110);
+  return sh;
+}
+
+/** Rebuilds the register tabs for these outlets and month. Returns { url, sheets }. */
+function buildImprestSheets_(outlets, month, data) {
+  var book = imprestBook_();
+  var company = companyName_();
+  var first = null, names = [];
+  outlets.forEach(function (o) {
+    var sh = writeImprestSheet_(book, imprestLedger_(o, month, data), company);
+    if (!first) first = sh;
+    names.push(sh.getName());
+  });
+  var blank = book.getSheetByName('Sheet1');
+  if (blank && book.getSheets().length > 1) book.deleteSheet(blank);
+  SpreadsheetApp.flush();
+  return { url: book.getUrl() + (first ? '#gid=' + first.getSheetId() : ''), sheets: names };
+}
+
+/** App button: build the register for one outlet (or ALL the user can see) and month. */
+function buildImprestSheet_(d, user) {
+  var month = monthOf_(d.month);
+  var outlets;
+  if (d.outletId === 'ALL') {
+    outlets = readAll_('Outlets').filter(function (o) { return isTrue_(o.Active) && canAccessOutlet_(user, o.Outlet_ID); });
+    if (!outlets.length) fail_('VALIDATION', 'No outlets to build.');
+  } else {
+    outlets = [requireOutletForRead_(user, d.outletId)];
+  }
+  var res = buildImprestSheets_(outlets, month, imprestData_());
+  log_('INFO', 'buildImprestSheet', user.Username, 'Built ' + res.sheets.join(', '), '');
+  return res;
+}
+
+/**
+ * Runs every morning from the report trigger: keeps this month's register (and last
+ * month's, during the first 5 days) up to date for every active outlet.
+ */
+function refreshImprestSheets() {
+  var outlets = readAll_('Outlets').filter(function (o) { return isTrue_(o.Active); });
+  if (!outlets.length) return null;
+  var month = fmtDate_(new Date()).slice(0, 7);
+  var data = imprestData_();
+  var res = buildImprestSheets_(outlets, month, data);
+  if (Number(fmtDate_(new Date()).slice(8, 10)) <= 5) buildImprestSheets_(outlets, prevMonth_(month), data);
+  log_('INFO', 'imprestSheets', '', 'Imprest registers refreshed for ' + month, res.sheets.join(', '));
+  return res;
 }
 
 // ───────────────────────── email reports ─────────────────────────
@@ -837,6 +1086,12 @@ function installReportTrigger_() {
 
 /** Runs every morning (trigger made by setup). Sends each user the report they asked for. */
 function sendScheduledReports() {
+  try {
+    refreshImprestSheets();
+  } catch (e) {
+    log_('ERROR', 'imprestSheets', '', 'Imprest sheet refresh failed: ' + e.message, String(e.stack || e));
+    notifyOwner_('imprestSheets', 'Imprest sheet refresh failed: ' + e.message, String(e.stack || e));
+  }
   var now = new Date();
   var dow = Utilities.formatDate(now, TZ, 'u');   // 1 = Monday
   var dom = Utilities.formatDate(now, TZ, 'd');
