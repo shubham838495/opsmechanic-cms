@@ -35,13 +35,13 @@ var REPORT_HOUR = 10;                                       // reports go out ar
 var FIRST_RUN_OUTLETS = [];
 
 var SCHEMA = {
-  Outlets:    ['Outlet_ID', 'Outlet_Code', 'Outlet_Name', 'Area', 'Opening_Imprest', 'Active', 'Created_At'],
+  Outlets:    ['Outlet_ID', 'Outlet_Code', 'Outlet_Name', 'Area', 'Opening_Imprest', 'Active', 'Created_At', 'Opening_Banking_Due'],
   Users:      ['User_ID', 'Name', 'Username', 'Pass_Hash', 'Salt', 'Role', 'Outlet_IDs', 'Active', 'Created_At', 'Last_Login',
                'Email', 'Report_Frequency', 'Last_Report_Sent'],
   Lists:      ['Type', 'Value', 'Outlet_ID', 'Active'],
   Vouchers:   ['Voucher_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Vendor_Name', 'Category',
                'Description', 'Amount_INR', 'Bill_Ref_No', 'Payment_Mode', 'Submitted_By',
-               'Voucher_Photo_URL', 'Bill_Photo_URL', 'Created_On_Device', 'Synced_At', 'Status'],
+               'Voucher_Photo_URL', 'Bill_Photo_URL', 'Created_On_Device', 'Synced_At', 'Status', 'Booklet_No'],
   Due_Bills:  ['Bill_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Vendor_Name', 'Amount_INR',
                'Bill_No', 'Bill_Photo_URL', 'Note', 'Submitted_By', 'Created_On_Device', 'Synced_At',
                'Status', 'Paid_On', 'Paid_By'],
@@ -56,7 +56,7 @@ var SCHEMA = {
 
 // Columns kept as plain text so Sheets never turns "2026-12-07" or "00123" into something else.
 var TEXT_COLUMNS = ['Outlet_ID', 'Outlet_Code', 'User_ID', 'Username', 'Outlet_IDs', 'Value', 'Voucher_ID',
-  'Client_ID', 'Date', 'Bill_Ref_No', 'Bill_ID', 'Bill_No', 'Entry_ID', 'Reimb_ID', 'Ref_No', 'Key', 'Created_On_Device',
+  'Client_ID', 'Date', 'Bill_Ref_No', 'Bill_ID', 'Bill_No', 'Entry_ID', 'Reimb_ID', 'Ref_No', 'Booklet_No', 'Key', 'Created_On_Device',
   'Synced_At', 'Paid_On', 'Created_At', 'Last_Login', 'Timestamp', 'Last_Report_Sent'];
 
 var DEFAULT_LISTS = {
@@ -66,7 +66,8 @@ var DEFAULT_LISTS = {
 };
 
 /** Ways head office can top up (reimburse) an outlet's imprest. */
-var REIMBURSE_MODES = ['Cash', 'Bank transfer', 'UPI', 'Cheque'];
+var CAFE_CASH_MODE = 'From cafe cash';
+var REIMBURSE_MODES = [CAFE_CASH_MODE, 'Cash', 'Bank transfer', 'UPI', 'Cheque'];
 
 /** A voucher with one of these payment modes is paid out of the imprest (reduces the balance). */
 var IMPREST_PAYMENT_MODES = ['', 'Imprest Cash'];
@@ -426,7 +427,8 @@ function bootstrap_(d, user) {
     .filter(function (o) { return canAccessOutlet_(user, o.Outlet_ID); })
     .map(function (o) {
       return { id: String(o.Outlet_ID), code: String(o.Outlet_Code), name: String(o.Outlet_Name),
-               area: String(o.Area), openingImprest: Number(o.Opening_Imprest) || 0, active: isTrue_(o.Active) };
+               area: String(o.Area), openingImprest: Number(o.Opening_Imprest) || 0,
+               openingBankingDue: Number(o.Opening_Banking_Due) || 0, active: isTrue_(o.Active) };
     });
   var lists = { VENDOR: [], CATEGORY: [], PAYMENT_MODE: [] };
   readAll_('Lists').forEach(function (l) {
@@ -444,8 +446,29 @@ function bootstrap_(d, user) {
     lists: lists,
     settings: settings,
     reimburseModes: REIMBURSE_MODES,
+    hints: voucherHints_(outlets),
     serverTime: nowStamp_()
   };
+}
+
+/**
+ * For fast filling, per outlet: the last booklet voucher no. used, and for each vendor the
+ * category / paid-by / description used last time. Built from the latest 1500 vouchers.
+ */
+function voucherHints_(outlets) {
+  var ids = {};
+  outlets.forEach(function (o) { ids[o.id] = true; });
+  var out = {};
+  var rows = readAll_('Vouchers');
+  rows.slice(Math.max(0, rows.length - 1500)).forEach(function (v) {
+    var id = String(v.Outlet_ID);
+    if (!ids[id]) return;
+    var h = out[id] = out[id] || { lastBooklet: '', vendors: {} };
+    if (String(v.Booklet_No || '')) h.lastBooklet = String(v.Booklet_No);
+    if (v.Vendor_Name) h.vendors[String(v.Vendor_Name)] = { category: String(v.Category || ''), paymentMode: String(v.Payment_Mode || ''),
+      description: String(v.Description || '') };
+  });
+  return out;
 }
 
 function canAccessOutlet_(user, outletId) {
@@ -469,7 +492,16 @@ function submitVoucher_(d, user) {
     var amount = requireAmount_(d.amount);
     if (!d.vendor) fail_('VALIDATION', 'Vendor is required.');
     if (!d.photos || !d.photos.voucher) fail_('VALIDATION', 'Voucher photo or PDF is required.');
+    // Optional number printed on the outlet's own voucher booklet. Must not repeat within the outlet.
+    var booklet = clean_(d.bookletNo).slice(0, 30);
+    if (booklet) {
+      var used = readAll_('Vouchers').filter(function (v) {
+        return String(v.Outlet_ID) === String(outlet.Outlet_ID) && String(v.Booklet_No || '').toLowerCase() === booklet.toLowerCase();
+      })[0];
+      if (used) fail_('VALIDATION', 'Booklet voucher no. ' + booklet + ' is already used on ' + used.Voucher_ID + ' (' + used.Date + '). Check the number.');
+    }
     return {
+      Booklet_No: booklet,
       Date: requireDate_(d.date), Vendor_Name: clean_(d.vendor), Category: clean_(d.category),
       Description: clean_(d.description), Amount_INR: amount, Bill_Ref_No: clean_(d.billRef),
       Payment_Mode: clean_(d.paymentMode) || 'Imprest Cash', Status: 'SUBMITTED'
@@ -718,7 +750,7 @@ function accounts_(d, user) {
   var rows = [];
   if (type === 'all' || type === 'vouchers') {
     readAll_('Vouchers').filter(keep).forEach(function (v) {
-      rows.push({ kind: 'Voucher', id: String(v.Voucher_ID), date: String(v.Date), outletId: String(v.Outlet_ID),
+      rows.push({ kind: 'Voucher', id: String(v.Voucher_ID), booklet: String(v.Booklet_No || ''), date: String(v.Date), outletId: String(v.Outlet_ID),
         outlet: String(v.Outlet_Name), vendor: String(v.Vendor_Name), category: String(v.Category || ''),
         description: String(v.Description || ''), ref: String(v.Bill_Ref_No || ''), amount: Number(v.Amount_INR) || 0,
         status: String(v.Payment_Mode || 'Imprest Cash'), voucherUrl: String(v.Voucher_Photo_URL || ''),
@@ -727,7 +759,7 @@ function accounts_(d, user) {
   }
   if (type === 'all' || type === 'bills') {
     readAll_('Due_Bills').filter(keep).forEach(function (b) {
-      rows.push({ kind: 'Due bill', id: String(b.Bill_ID), date: String(b.Date), outletId: String(b.Outlet_ID),
+      rows.push({ kind: 'Due bill', id: String(b.Bill_ID), booklet: '', date: String(b.Date), outletId: String(b.Outlet_ID),
         outlet: String(b.Outlet_Name), vendor: String(b.Vendor_Name), category: '', description: String(b.Note || ''),
         ref: String(b.Bill_No || ''), amount: Number(b.Amount_INR) || 0,
         status: b.Status === 'PAID' ? 'Paid ' + String(b.Paid_On || '') : 'Due', voucherUrl: '',
@@ -788,7 +820,7 @@ function photosPdf_(d, user) {
         pics.push('<div class="pic"><div class="cap">' + p[0] + ' — could not open file</div></div>');
       }
     });
-    parts.push('<div class="entry"><div class="hd"><b>' + htmlEsc_(r.date) + ' · ' + htmlEsc_(r.id) + ' · ' + htmlEsc_(r.vendor) +
+    parts.push('<div class="entry"><div class="hd"><b>' + htmlEsc_(r.date) + ' · ' + htmlEsc_(r.id) + (r.booklet ? ' · Booklet ' + htmlEsc_(r.booklet) : '') + ' · ' + htmlEsc_(r.vendor) +
       '</b><span>₹' + r.amount.toFixed(2) + '</span></div><div class="sub">' + htmlEsc_(r.outlet) + ' · ' + htmlEsc_(r.kind) + ' · ' +
       htmlEsc_(r.status) + (r.ref ? ' · Ref ' + htmlEsc_(r.ref) : '') + (r.description ? ' · ' + htmlEsc_(r.description) : '') + '</div>' +
       (pics.length ? pics.join('') : '<div class="none">No photo attached</div>') + '</div>');
@@ -909,6 +941,7 @@ function saveOutlet_(d, user) {
     if (clash) fail_('VALIDATION', 'Code ' + code + ' is already used by ' + clash.Outlet_Name + '.');
     var fields = { Outlet_Code: code, Outlet_Name: name, Area: clean_(d.area),
                    Opening_Imprest: Number(d.openingImprest) || 0, Active: d.active === false ? 'FALSE' : 'TRUE' };
+    if (d.openingBankingDue !== undefined) fields.Opening_Banking_Due = Number(d.openingBankingDue) || 0;
     if (d.id) {
       var cur = all.filter(function (o) { return String(o.Outlet_ID) === String(d.id); })[0];
       if (!cur) fail_('VALIDATION', 'Outlet not found.');
@@ -1097,7 +1130,7 @@ function imprestLedger_(outlet, month, data) {
     var amt = Number(v.Amount_INR) || 0, date = String(v.Date), fromImprest = isImprestPaid_(v);
     if (date < start) { if (fromImprest) opening -= amt; return; }
     if (date >= end) return;
-    lines.push({ date: date, kind: 'OUT', ref: String(v.Voucher_ID), party: String(v.Vendor_Name),
+    lines.push({ date: date, kind: 'OUT', ref: String(v.Voucher_ID), booklet: String(v.Booklet_No || ''), party: String(v.Vendor_Name),
                  category: String(v.Category || ''), desc: String(v.Description || ''),
                  mode: String(v.Payment_Mode || 'Imprest Cash'), received: 0, spent: fromImprest ? amt : 0,
                  amount: amt, url: String(v.Voucher_Photo_URL || '') });
@@ -1125,12 +1158,48 @@ function imprestLedger_(outlet, month, data) {
     imprestAmount: round2_(Number(outlet.Opening_Imprest) || 0),
     toReimburse: round2_((Number(outlet.Opening_Imprest) || 0) - bal),
     opening: round2_(opening), received: round2_(received), spent: round2_(spent),
-    otherPaid: round2_(otherPaid), closing: round2_(bal), lines: lines, byCategory: byCategory
+    otherPaid: round2_(otherPaid), closing: round2_(bal), lines: lines, byCategory: byCategory,
+    banking: bankingLedger_(outlet, month, data)
   };
 }
 
 function imprestData_() {
-  return { vouchers: readAll_('Vouchers'), reimb: readAll_('Imprest_Reimbursements') };
+  return { vouchers: readAll_('Vouchers'), reimb: readAll_('Imprest_Reimbursements'), daily: readAll_('Daily_Cash') };
+}
+
+/**
+ * Banking (cafe sales cash) for one outlet and month:
+ *   banking due = opening due + cash collected − deposited in bank − cash given to refill the imprest
+ */
+function bankingLedger_(outlet, month, data) {
+  var id = String(outlet.Outlet_ID);
+  var start = month + '-01', end = nextMonth_(month) + '-01';
+  var opening = Number(outlet.Opening_Banking_Due) || 0;
+  var days = {};
+  function day(date) { return days[date] = days[date] || { date: date, collected: 0, deposit: 0, toImprest: 0 }; }
+  (data.daily || []).forEach(function (r) {
+    if (String(r.Outlet_ID) !== id) return;
+    var date = String(r.Date), c = Number(r.Cash_Added_For_Banking) || 0, dep = Number(r.Deposit) || 0;
+    if (date < start) { opening += c - dep; return; }
+    if (date >= end) return;
+    var x = day(date); x.collected += c; x.deposit += dep;
+  });
+  data.reimb.forEach(function (r) {
+    if (String(r.Outlet_ID) !== id || String(r.Mode) !== CAFE_CASH_MODE) return;
+    var date = String(r.Date), amt = Number(r.Amount_INR) || 0;
+    if (date < start) { opening -= amt; return; }
+    if (date >= end) return;
+    day(date).toImprest += amt;
+  });
+  var due = opening, collected = 0, deposited = 0, toImprest = 0;
+  var list = Object.keys(days).sort().map(function (k) {
+    var x = days[k];
+    due += x.collected - x.deposit - x.toImprest;
+    collected += x.collected; deposited += x.deposit; toImprest += x.toImprest;
+    return { date: x.date, collected: round2_(x.collected), deposit: round2_(x.deposit), toImprest: round2_(x.toImprest), due: round2_(due) };
+  });
+  return { opening: round2_(opening), collected: round2_(collected), deposited: round2_(deposited),
+           toImprest: round2_(toImprest), closing: round2_(due), days: list };
 }
 
 /** App: one outlet's imprest for a month. */
@@ -1167,7 +1236,7 @@ function writeImprestSheet_(book, L, company) {
   var sh = book.getSheetByName(name) || book.insertSheet(name);
   sh.clear();
   var cats = Object.keys(L.byCategory).sort();
-  var head = ['Date', 'Voucher / Ref no.', 'Vendor / Received', 'Description', 'Paid by',
+  var head = ['Date', 'Voucher / Booklet no.', 'Vendor / Received', 'Description', 'Paid by',
               'Imprest received', 'Expense from imprest', 'Imprest balance']
     .concat(cats.map(function (c) { return c.toUpperCase(); })).concat(['Photo / proof']);
   var W = head.length;
@@ -1183,7 +1252,7 @@ function writeImprestSheet_(book, L, company) {
   var firstData = rows.length + 1;
   rows.push(pad(['', '', 'Opening balance', '', '', '', '', L.opening]));
   L.lines.forEach(function (l) {
-    var r = [l.date, l.ref, l.party, l.desc, l.kind === 'IN' ? '' : l.mode,
+    var r = [l.date, l.ref + (l.booklet ? ' / ' + l.booklet : ''), l.party, l.desc, l.kind === 'IN' ? '' : l.mode,
              l.received || '', l.spent || '', l.balance];
     cats.forEach(function (c) { r.push(l.kind === 'OUT' && (l.category || l.party || 'Other') === c ? l.amount : ''); });
     r.push(l.url);
@@ -1197,6 +1266,15 @@ function writeImprestSheet_(book, L, company) {
   rows.push(pad(['Closing imprest balance', '', '', '', '', '', '', L.closing]));
   rows.push(pad(['To reimburse (imprest amount − closing balance)', '', '', '', '', '', '', L.toReimburse]));
   rows.push(pad(['Paid by other modes (UPI etc. — not from imprest)', '', '', '', '', '', '', L.otherPaid]));
+  rows.push(pad([]));
+  // Banking: cafe sales cash collected, deposited, used for imprest, and what is still due to the bank.
+  var B = L.banking;
+  var bankHead = rows.length + 1;
+  rows.push(pad(['BANKING (cafe cash)', 'Cash collected', 'Deposited in bank', 'Used for imprest', 'Banking due']));
+  rows.push(pad(['Opening banking due', '', '', '', B.opening]));
+  B.days.forEach(function (x) { rows.push(pad([x.date, x.collected || '', x.deposit || '', x.toImprest || '', x.due])); });
+  var bankTotal = rows.length + 1;
+  rows.push(pad(['TOTAL', B.collected, B.deposited, B.toImprest, B.closing]));
   rows.push(pad([]));
   rows.push(pad(['Prepared by', '', '', 'Checked by', '', '', 'Approved by']));
   rows.push(pad(['Generated ' + nowStamp_() + ' by ' + APP_NAME]));
@@ -1212,6 +1290,9 @@ function writeImprestSheet_(book, L, company) {
   sh.getRange(5, 1, 1, W).setFontWeight('bold').setBackground('#0f172a').setFontColor('#ffffff').setWrap(true);
   sh.getRange(totalRow, 1, 1, W).setFontWeight('bold').setBackground('#fde68a');
   sh.getRange(totalRow + 2, 1, 2, W).setFontWeight('bold');
+  sh.getRange(bankHead + 1, 2, bankTotal - bankHead, 4).setNumberFormat('#,##0.00');
+  sh.getRange(bankHead, 1, 1, 5).setFontWeight('bold').setBackground('#0f172a').setFontColor('#ffffff');
+  sh.getRange(bankTotal, 1, 1, 5).setFontWeight('bold').setBackground('#bfdbfe');
   sh.setFrozenRows(5);
   sh.setColumnWidths(1, 2, 110);
   sh.setColumnWidth(3, 170);

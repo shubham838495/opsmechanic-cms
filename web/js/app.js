@@ -403,7 +403,7 @@
         '<a class="big" href="#/new/dueBill"><span class="ic">📌</span><b>Due bill</b><span>Bill to pay later</span></a>' +
         '<a class="big" href="#/new/dailyCash"><span class="ic">💰</span><b>Daily cash</b><span>Banking & deposit</span></a>' +
         '<a class="big" href="#/new/reimburse"><span class="ic">🔁</span><b>Imprest received</b><span>Top-up / reimbursement</span></a>' +
-        '<a class="big" href="#/imprest"><span class="ic">📒</span><b>Imprest</b><span>Balance & register</span></a>' +
+        '<a class="big" href="#/imprest"><span class="ic">📒</span><b>Imprest & banking</b><span>Balances & register</span></a>' +
         '<a class="big" href="#/history"><span class="ic">📊</span><b>History</b><span>Entries & due list</span></a>' +
         '<a class="big" href="#/accounts"><span class="ic">🧾</span><b>Accounts</b><span>Vouchers & bills · export</span></a>' +
         '</div>' + installCard() +
@@ -431,8 +431,45 @@
     reimburse: { title: 'Imprest received', photos: [['proof', 'Proof (photo or PDF, optional)', false]] }
   };
 
+  // ───────────── fast filling ─────────────
+
+  /** "0457" → "0458", "A-099" → "A-100". Keeps the leading zeros. Text with no number at the end stays as is. */
+  function nextBooklet(s) {
+    var m = /^(.*?)(\d+)$/.exec(String(s || ''));
+    if (!m) return '';
+    var n = String(Number(m[2]) + 1);
+    while (n.length < m[2].length) n = '0' + n;
+    return m[1] + n;
+  }
+
+  /** Server hints (from all phones) with this phone's own recent entries on top. */
+  function loadFastHints(outletId) {
+    var srv = (state.boot && state.boot.hints && state.boot.hints[outletId]) || { lastBooklet: '', vendors: {} };
+    return OM.db.get('kv', 'fast').then(function (all) {
+      var mine = (all || {})[outletId] || { lastBooklet: '', vendors: {} };
+      return { lastBooklet: mine.lastBooklet || srv.lastBooklet || '',
+               vendors: Object.assign({}, srv.vendors || {}, mine.vendors || {}) };
+    });
+  }
+
+  function saveFastHints(outletId, p) {
+    return OM.db.get('kv', 'fast').then(function (all) {
+      all = all || {};
+      var h = all[outletId] = all[outletId] || { lastBooklet: '', vendors: {} };
+      if (p.bookletNo) h.lastBooklet = p.bookletNo;
+      if (p.vendor) h.vendors[p.vendor] = { category: p.category || '', paymentMode: p.paymentMode || '', description: p.description || '' };
+      return OM.db.put('kv', all, 'fast');
+    }).catch(function () {});
+  }
+
   function vendorField() {
     var vendors = listFor('VENDOR');
+    var o = outlet();
+    var h = o && state.boot && state.boot.hints && state.boot.hints[o.id];
+    if (h && h.vendors) {
+      var recent = Object.keys(h.vendors).reverse().filter(function (v) { return vendors.indexOf(v) !== -1; }).slice(0, 5);
+      if (recent.length) vendors = recent.concat(vendors.filter(function (v) { return recent.indexOf(v) === -1; }));
+    }
     return '<label for="vendor">Vendor <span class="req">*</span></label>' +
       '<select id="vendor" required><option value="">Select vendor…</option>' +
       vendors.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') +
@@ -444,9 +481,13 @@
     var o = outlet();
     if (!o) { location.hash = '#/home'; return; }
     var cfg = FORMS[type];
-    var body = '<label for="date">Date <span class="req">*</span></label><input id="date" type="date" required max="' + today() + '" value="' + today() + '">';
+    var startDate = state.stickyDate && state.stickyDate.type === type && state.stickyDate.outletId === o.id ? state.stickyDate.date : today();
+    var body = '<label for="date">Date <span class="req">*</span></label><input id="date" type="date" required max="' + today() + '" value="' + esc(startDate) + '">';
     if (type === 'voucher') {
-      body += vendorField() +
+      body += '<label for="bookletNo">Voucher no. (from your booklet, optional)</label>' +
+        '<input id="bookletNo" inputmode="numeric" autocomplete="off" placeholder="e.g. 0457">' +
+        '<p class="muted" id="bookletHint" style="margin:-4px 0 8px"></p>' +
+        vendorField() +
         '<label for="category">Category (optional)</label><select id="category"><option value="">— None —</option>' +
         listFor('CATEGORY').map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') + '</select>' +
         '<label for="amount">Amount (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
@@ -461,16 +502,19 @@
         '<label for="note">Note</label><textarea id="note"></textarea>';
     } else if (type === 'reimburse') {
       var pre = state.reimbursePrefill && state.reimbursePrefill.outletId === o.id ? state.reimbursePrefill.amount : '';
-      var modes = (state.boot.reimburseModes || ['Cash', 'Bank transfer', 'UPI', 'Cheque']);
-      body += '<p class="muted">Money received to refill this outlet\'s imprest (usually equal to what was spent).</p>' +
+      var modes = (state.boot.reimburseModes || ['From cafe cash', 'Cash', 'Bank transfer', 'UPI', 'Cheque']);
+      body += '<p class="muted">Money that refilled this outlet\'s imprest (usually equal to what was spent). ' +
+        'Choose <b>From cafe cash</b> when it came out of the cafe\'s sales cash — that also lowers the banking due.</p>' +
         '<label for="amount">Amount received (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required value="' + esc(pre > 0 ? pre : '') + '">' +
         '<div class="row"><div><label for="mode">Received as</label><select id="mode">' +
         modes.map(function (m) { return '<option>' + esc(m) + '</option>'; }).join('') + '</select></div>' +
         '<div><label for="refNo">Ref / UTR no.</label><input id="refNo"></div></div>' +
         '<label for="note">Note</label><textarea id="note" placeholder="e.g. Reimbursement for 1–15 Dec"></textarea>';
     } else {
-      body += '<label for="cashAdded">Daily cash added for banking (₹)</label><input id="cashAdded" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
-        '<label for="deposit">Deposit (₹)</label><input id="deposit" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
+      body += '<label for="cashAdded">Cash collected today (₹)</label><input id="cashAdded" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
+        '<label for="deposit">Deposited in bank today (₹)</label><input id="deposit" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
+        '<p class="muted">Cash not deposited stays as <b>banking due</b>. If cafe cash is used to refill the imprest, record it in ' +
+        '<b>Imprest received → From cafe cash</b>.</p>' +
         '<label for="remarks">Remarks</label><textarea id="remarks"></textarea>';
     }
     cfg.photos.forEach(function (p) { body += photoField(p[0], p[1], p[2]); });
@@ -478,17 +522,46 @@
     $app.innerHTML = header(cfg.title, { back: '#/home' }) +
       '<form class="card" id="entry" novalidate>' + body +
       '<div id="formErr" class="err"></div>' +
-      '<button class="btn accent" type="submit">Save</button>' +
+      '<button class="btn accent" type="submit" data-next="0">Save</button>' +
+      (type === 'voucher' || type === 'dueBill' ? '<button class="btn light" type="submit" data-next="1" style="margin-top:8px">Save & add next ➜</button>' : '') +
       '<p class="muted center">Saves on this phone instantly. Uploads by itself when internet is available.</p></form>';
 
     var photos = {};
     bindPhotos(photos);
+    var fast = { lastBooklet: '', vendors: {} };
     var vSel = document.getElementById('vendor');
     if (vSel) vSel.onchange = function () {
       var n = document.getElementById('vendorNew');
       n.hidden = vSel.value !== '__new';
-      if (!n.hidden) n.focus();
+      if (!n.hidden) { n.focus(); return; }
+      // Fast filling: same category / paid by / description as last time with this vendor.
+      var h = type === 'voucher' && fast.vendors[vSel.value];
+      if (!h) return;
+      var setIf = function (id, v) { var el = document.getElementById(id); if (el && v && !el.dataset.touched) el.value = v; };
+      setIf('category', h.category);
+      setIf('paymentMode', h.paymentMode);
+      setIf('description', h.description);
+      var amt = document.getElementById('amount');
+      if (amt && !amt.value) amt.focus();
     };
+    ['category', 'paymentMode', 'description'].forEach(function (id) {
+      var el = document.getElementById(id);
+      if (el) el.addEventListener('input', function () { el.dataset.touched = '1'; });
+    });
+    var nextFlag = false;
+    $app.querySelectorAll('#entry button[type=submit]').forEach(function (b) {
+      b.addEventListener('click', function () { nextFlag = b.dataset.next === '1'; });
+    });
+    if (type === 'voucher') {
+      loadFastHints(o.id).then(function (f) {
+        fast = f;
+        var bn = document.getElementById('bookletNo');
+        if (bn && f.lastBooklet) {
+          bn.value = nextBooklet(f.lastBooklet);
+          document.getElementById('bookletHint').textContent = 'Last used: ' + f.lastBooklet + ' · change if your booklet shows a different number';
+        }
+      });
+    }
 
     document.getElementById('entry').onsubmit = function (ev) {
       ev.preventDefault();
@@ -510,6 +583,7 @@
         if (!(Number(payload.amount) > 0)) errors.push('Enter an amount more than 0.');
       }
       if (type === 'voucher') {
+        payload.bookletNo = val('bookletNo');
         payload.description = val('description');
         payload.billRef = val('billRef');
         payload.paymentMode = val('paymentMode');
@@ -531,11 +605,22 @@
       }
       if (errors.length) { errBox.innerHTML = errors.map(esc).join('<br>'); return; }
 
-      var btn = ev.target.querySelector('button[type=submit]');
+      var btn = ev.target.querySelector('button[type=submit][data-next="' + (nextFlag ? 1 : 0) + '"]') || ev.target.querySelector('button[type=submit]');
+      var goNext = nextFlag;
       busy(btn, true, 'Saving…');
       var stored = {};
       Object.keys(photos).forEach(function (k) { stored[k] = { blob: photos[k].blob, mime: photos[k].mime }; });
-      OM.sync.enqueue(type, payload, stored).then(function () {
+      // A booklet number waiting on this phone must not be typed twice either.
+      var dupCheck = payload.bookletNo ? OM.db.all('outbox').then(function (items) {
+        var clash = items.filter(function (i) {
+          return i.type === 'voucher' && i.status !== 'done' && i.payload.outletId === o.id &&
+            String(i.payload.bookletNo || '').toLowerCase() === payload.bookletNo.toLowerCase();
+        })[0];
+        if (clash) throw new Error('Booklet voucher no. ' + payload.bookletNo + ' is already saved on this phone (waiting to upload).');
+      }) : Promise.resolve();
+      dupCheck.then(function () { return OM.sync.enqueue(type, payload, stored); }).then(function () {
+        return type === 'voucher' ? saveFastHints(o.id, payload) : null;
+      }).then(function () {
         toast('Saved on phone ✓ Uploading…');
         if (newVendor) {
           // Show it in this outlet's drop-down straight away (even offline); the server adds it for good on upload.
@@ -544,11 +629,19 @@
           if (!known) { vl.push({ value: newVendor, outletId: o.id, active: true }); OM.db.put('kv', state.boot, 'boot'); }
         }
         if (type === 'reimburse') state.reimbursePrefill = null;
+        state.stickyDate = goNext ? { type: type, outletId: o.id, date: payload.date } : null;
+        if (goNext) {
+          viewForm(type);   // fresh form: same date, next booklet number, focus on vendor
+          var vs = document.getElementById('vendor');
+          if (vs) vs.focus();
+          window.scrollTo(0, 0);
+          return refreshCounts().then(function () { kickSync(false); });
+        }
         location.hash = type === 'reimburse' ? '#/imprest' : '#/home';
         return refreshCounts().then(function () { render(); kickSync(false); });
       }).catch(function (e) {
         busy(btn, false);
-        errBox.textContent = 'Could not save on this phone: ' + e.message + '. Free some storage and try again.';
+        errBox.textContent = /Booklet/.test(e.message) ? e.message : 'Could not save on this phone: ' + e.message + '. Free some storage and try again.';
       });
     };
   }
@@ -636,7 +729,7 @@
     if (histTab === 'vouchers') {
       html = data.vouchers.length ? data.vouchers.map(function (v) {
         return '<div class="item"><div class="main"><b>' + esc(v.Vendor_Name) + (v.Category ? ' · ' + esc(v.Category) : '') + '</b>' +
-          '<div class="sub">' + esc(v.Date) + ' · ' + esc(v.Voucher_ID) + (v.Description ? ' · ' + esc(v.Description) : '') + '</div>' +
+          '<div class="sub">' + esc(v.Date) + ' · ' + esc(v.Voucher_ID) + (v.Booklet_No ? ' · Booklet ' + esc(v.Booklet_No) : '') + (v.Description ? ' · ' + esc(v.Description) : '') + '</div>' +
           '<div class="sub">' + esc(v.Submitted_By) + (v.Voucher_Photo_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(v.Voucher_Photo_URL) + '">voucher</a>' : '') +
           (v.Bill_Photo_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(v.Bill_Photo_URL) + '">bill</a>' : '') + '</div>' +
           (!v.Voucher_Photo_URL || !v.Bill_Photo_URL ? '<div class="sub" style="margin-top:6px">' +
@@ -657,7 +750,7 @@
       }).join('') : '<div class="empty">No due bills</div>');
     } else if (histTab === 'daily') {
       html = data.dailyCash.length ? data.dailyCash.map(function (d) {
-        return '<div class="item"><div class="main"><b>' + esc(d.Date) + '</b><div class="sub">Added ' + inr(d.Cash_Added_For_Banking) +
+        return '<div class="item"><div class="main"><b>' + esc(d.Date) + '</b><div class="sub">Collected ' + inr(d.Cash_Added_For_Banking) +
           ' · Deposit ' + inr(d.Deposit) + '</div>' +
           (d.Remarks ? '<div class="sub">' + esc(d.Remarks) + '</div>' : '') + '<div class="sub">' + esc(d.Submitted_By) +
           (d.Deposit_Slip_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(d.Deposit_Slip_URL) + '">deposit slip</a>' : '') + '</div>' +
@@ -754,6 +847,13 @@
         : '<div class="stat"><span>Extra received (more than imprest)</span><b style="color:var(--bad)">' + inr(-L.toReimburse) + '</b></div>') +
       (L.otherPaid ? '<div class="stat"><span class="muted">Paid by UPI etc. (not from imprest)</span><span class="muted">' + inr(L.otherPaid) + '</span></div>' : '') +
       '</div>' +
+      (L.banking ? '<div class="card"><h2>Banking (cafe cash)</h2>' +
+        '<div class="stat"><span>Opening banking due</span><span>' + inr(L.banking.opening) + '</span></div>' +
+        '<div class="stat"><span>Cash collected</span><span style="color:var(--ok)">+' + inr(L.banking.collected) + '</span></div>' +
+        '<div class="stat"><span>Deposited in bank</span><span>−' + inr(L.banking.deposited) + '</span></div>' +
+        '<div class="stat"><span>Used to refill imprest</span><span>−' + inr(L.banking.toImprest) + '</span></div>' +
+        '<div class="stat"><span>Banking due balance</span><b style="color:' + (L.banking.closing > 0 ? 'var(--warn)' : 'var(--ok)') + '">' + inr(L.banking.closing) + '</b></div>' +
+        '</div>' : '') +
       '<div class="card"><h2>Expense heads</h2>' + (cats.length ? cats.map(function (c) {
         return '<div class="stat"><span>' + esc(c) + '</span><span>' + inr(L.byCategory[c]) + '</span></div>';
       }).join('') : '<div class="empty">No expenses this month</div>') + '</div>' +
@@ -851,7 +951,7 @@
       ? (!r.voucherUrl ? addPhotoBtn('voucher', r.id, 'voucher', r.outletId) : '') + (!r.billUrl ? addPhotoBtn('voucher', r.id, 'bill', r.outletId) : '')
       : (!r.billUrl ? addPhotoBtn('dueBill', r.id, 'bill', r.outletId) : '');
     return '<div class="item"><div class="main"><b>' + esc(r.vendor) + (r.category ? ' · ' + esc(r.category) : '') + '</b>' +
-      '<div class="sub">' + esc(r.date) + ' · ' + esc(r.id) + (r.ref ? ' · Ref ' + esc(r.ref) : '') + ' · ' + esc(r.outlet) + '</div>' +
+      '<div class="sub">' + esc(r.date) + ' · ' + esc(r.id) + (r.booklet ? ' · Booklet ' + esc(r.booklet) : '') + (r.ref ? ' · Ref ' + esc(r.ref) : '') + ' · ' + esc(r.outlet) + '</div>' +
       '<div class="sub"><span class="pill' + (r.kind === 'Voucher' ? '' : r.status === 'Due' ? ' warn' : ' ok') + '">' + esc(r.kind === 'Voucher' ? r.status : r.kind + ' · ' + r.status) + '</span>' +
       (r.description ? ' · ' + esc(r.description) : '') + (links ? ' · ' + links : '') + '</div>' +
       (add ? '<div class="sub" style="margin-top:6px">' + add + '</div>' : '') +
@@ -899,15 +999,15 @@
 
   function exportCsv(d, groups) {
     function cell(v) { v = v === undefined || v === null ? '' : String(v); return /[",\n]/.test(v) || /^[=+\-@]/.test(v) ? '"' + v.replace(/"/g, '""').replace(/^([=+\-@])/, "'$1") + '"' : v; }
-    var head = ['Date', 'Type', 'Voucher / Bill no.', 'Outlet', 'Vendor', 'Category', 'Description', 'Bill ref', 'Paid by / Status', 'Amount (INR)', 'Voucher photo', 'Bill photo', 'Entered by'];
+    var head = ['Date', 'Type', 'Voucher / Bill no.', 'Booklet no.', 'Outlet', 'Vendor', 'Category', 'Description', 'Bill ref', 'Paid by / Status', 'Amount (INR)', 'Voucher photo', 'Bill photo', 'Entered by'];
     var lines = [[accTitle(d)], [], head];
     groups.forEach(function (gp) {
       gp.rows.forEach(function (r) {
-        lines.push([r.date, r.kind, r.id, r.outlet, r.vendor, r.category, r.description, r.ref, r.status, r.amount.toFixed(2), r.voucherUrl, r.billUrl, r.by]);
+        lines.push([r.date, r.kind, r.id, r.booklet, r.outlet, r.vendor, r.category, r.description, r.ref, r.status, r.amount.toFixed(2), r.voucherUrl, r.billUrl, r.by]);
       });
-      if (gp.label) lines.push(['', '', '', '', '', '', '', '', 'Subtotal — ' + gp.label, gp.total.toFixed(2)], []);
+      if (gp.label) lines.push(['', '', '', '', '', '', '', '', '', 'Subtotal — ' + gp.label, gp.total.toFixed(2)], []);
     });
-    lines.push(['', '', '', '', '', '', '', '', 'GRAND TOTAL', Number(d.total).toFixed(2)]);
+    lines.push(['', '', '', '', '', '', '', '', '', 'GRAND TOTAL', Number(d.total).toFixed(2)]);
     var csv = '\ufeff' + lines.map(function (l) { return l.map(cell).join(','); }).join('\r\n');
     var blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
     var a = document.createElement('a');
@@ -922,7 +1022,7 @@
     var rows = groups.map(function (gp) {
       return (gp.label ? '<tr class="g"><td colspan="6">' + esc(gp.label) + '</td><td class="n">' + inr(gp.total) + '</td></tr>' : '') +
         gp.rows.map(function (r) {
-          return '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.id) + '</td><td>' + esc(r.outlet) + '</td><td>' + esc(r.vendor) +
+          return '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.id) + (r.booklet ? '<br><small>Booklet ' + esc(r.booklet) + '</small>' : '') + '</td><td>' + esc(r.outlet) + '</td><td>' + esc(r.vendor) +
             '</td><td>' + esc(r.description) + '</td><td>' + esc(r.kind === 'Voucher' ? r.status : r.status) + '</td><td class="n">' + inr(r.amount) + '</td></tr>';
         }).join('');
     }).join('');
@@ -1023,6 +1123,7 @@
         '<label>Area / city</label><input id="oarea" value="' + esc(o.area) + '" placeholder="e.g. Indore, MP">' +
         '<label>Imprest amount (₹) — fixed float this outlet holds, e.g. 20000</label><input id="oimp" type="number" step="0.01" min="0" value="' + esc(o.openingImprest) + '">' +
         '<p class="muted">Expenses are paid from this amount; each reimbursement refills it back to this amount.</p>' +
+        '<label>Opening banking due (₹) — cafe cash not yet deposited when you started using the app</label><input id="obank" type="number" step="0.01" min="0" value="' + esc(o.openingBankingDue || 0) + '">' +
         '<label class="check"><input type="checkbox" id="oact"' + (o.active ? ' checked' : '') + '> Active</label>' +
         '<div id="oErr" class="err"></div><button class="btn accent">Save outlet</button>' +
         (o.id ? '<button type="button" class="btn danger" id="odel">Delete outlet</button>' : '') + '</form>';
@@ -1039,7 +1140,7 @@
         busy(btn, true);
         OM.api.call('saveOutlet', {
           id: o.id, name: document.getElementById('oname').value, code: document.getElementById('ocode').value,
-          area: document.getElementById('oarea').value, openingImprest: document.getElementById('oimp').value,
+          area: document.getElementById('oarea').value, openingImprest: document.getElementById('oimp').value, openingBankingDue: document.getElementById('obank').value,
           active: document.getElementById('oact').checked
         }).then(saveBoot).then(function () { toast('Outlet saved ✓'); location.hash = '#/admin/outlets'; })
           .catch(function (e) { busy(btn, false); document.getElementById('oErr').textContent = e.message; });

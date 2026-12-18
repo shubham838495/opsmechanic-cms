@@ -187,7 +187,7 @@ ok('imprest: fixed float, spend, reimburse, ledger and register sheet', () => {
   assert(boot.ok, JSON.stringify(boot));
   const imp = boot.data.outlets.find((o) => o.code === 'IMP');
   assert.strictEqual(imp.openingImprest, 20000);
-  assert.deepStrictEqual(boot.data.reimburseModes, ['Cash', 'Bank transfer', 'UPI', 'Cheque']);
+  assert.deepStrictEqual(boot.data.reimburseModes, ['From cafe cash', 'Cash', 'Bank transfer', 'UPI', 'Cheque']);
   const month = today.slice(0, 7);
   const prev = g.prevMonth_(month);
   const photos = { voucher: { data: tinyJpeg, mime: 'image/jpeg' } };
@@ -320,6 +320,49 @@ ok('photos PDF: one file with the photos of the filtered entries, saved in Drive
   assert(f && /Exports/.test(f.path), f && f.path);
   assert(/data:image\/jpeg;base64,/.test(f.blob.html) && /Late Bill Co/.test(f.blob.html));
   assert.strictEqual(g.post({ action: 'photosPdf', token: A(), data: { outletId: 'ALL', from: today, to: today, vendor: 'zzz-none' } }).code, 'VALIDATION');
+});
+
+ok('booklet voucher no.: optional, unique per outlet, shown in accounts; hints for fast filling', () => {
+  const st = g.post({ action: 'login', data: { username: 'usha2', password: 'pass1' } });
+  const tok = st.data.token, usnId = st.data.bootstrap.outlets[0].id;
+  const pic = { voucher: { data: tinyJpeg, mime: 'image/jpeg' } };
+  const v = (cid, no, extra) => g.post({ action: 'submitVoucher', token: tok, data: Object.assign({ clientId: cid, outletId: usnId, date: today,
+    vendor: 'Booklet Dairy', category: 'Milk', paymentMode: 'UPI', description: '20 L milk', amount: 60, bookletNo: no, photos: pic }, extra || {}) });
+  assert(v('bookbook-1', '0457').ok);
+  const dup = v('bookbook-2', '0457');
+  assert.strictEqual(dup.code, 'VALIDATION');
+  assert(/already used/.test(dup.error));
+  assert(v('bookbook-3', '0458').ok);
+  assert(v('bookbook-4', '').ok, 'booklet no. is optional');
+  const imp = g.readAll_('Outlets').find((o) => o.Outlet_Code === 'IMP');
+  assert(g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'bookbook-5', outletId: imp.Outlet_ID, date: today, vendor: 'X', amount: 5, bookletNo: '0457', photos: pic } }).ok,
+    'same number is fine at another outlet');
+  const acc = g.post({ action: 'accounts', token: tok, data: { outletId: usnId, from: today, to: today, vendor: 'booklet' } }).data;
+  assert(acc.rows.some((r) => r.booklet === '0458'));
+  const h = g.post({ action: 'bootstrap', token: tok, data: {} }).data.hints[usnId];
+  assert.strictEqual(h.lastBooklet, '0458');
+  assert.deepStrictEqual(h.vendors['Booklet Dairy'], { category: 'Milk', paymentMode: 'UPI', description: '20 L milk' });
+});
+
+ok('banking due = opening + cash collected − deposits − cash used to refill imprest', () => {
+  const sv = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Bank Test', code: 'BNK', area: 'Indore', openingImprest: 10000, openingBankingDue: 2000 } });
+  assert(sv.ok, JSON.stringify(sv));
+  const o = sv.data.outlets.find((x) => x.code === 'BNK');
+  assert.strictEqual(o.openingBankingDue, 2000);
+  const month = today.slice(0, 7), prev = g.prevMonth_(month);
+  const dc = (cid, date, cash, dep) => assert(g.post({ action: 'submitDailyCash', token: A(), data: { clientId: cid, outletId: o.id, date, cashAdded: cash, deposit: dep } }).ok);
+  dc('bankbank-1', prev + '-10', 5000, 4000);          // last month: +1000 due
+  dc('bankbank-2', today, 3000, 1000);
+  const r = (cid, mode, amt) => assert(g.post({ action: 'submitReimbursement', token: A(), data: { clientId: cid, outletId: o.id, date: today, amount: amt, mode } }).ok);
+  r('bankrmb-1', 'From cafe cash', 1500);
+  r('bankrmb-2', 'Bank transfer', 700);                // head office money: banking untouched
+  const L = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data;
+  assert.deepStrictEqual([L.banking.opening, L.banking.collected, L.banking.deposited, L.banking.toImprest, L.banking.closing], [3000, 3000, 1000, 1500, 3500]);
+  assert.strictEqual(L.received, 2200, 'both refills count as imprest received');
+  g.post({ action: 'buildImprestSheet', token: A(), data: { outletId: o.id, month } });
+  const rows = g.__state.books.BOOK1.getSheetByName('BNK ' + month).rows;
+  const bt = rows.filter((x) => x[0] === 'TOTAL')[1];
+  assert.deepStrictEqual(bt.slice(0, 5), ['TOTAL', 3000, 1000, 1500, 3500]);
 });
 
 console.log('\n' + pass + ' backend checks passed');
