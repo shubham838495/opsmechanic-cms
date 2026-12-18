@@ -215,6 +215,7 @@
           rerenderIfLive();
           // Balance changes once an entry reaches the server: refresh the open Imprest screen.
           if (s && s.sent && /^#\/imprest/.test(location.hash)) viewImprest();
+          if (s && s.sent) refreshBoot().catch(function () {});   // pick up vendors added from other phones
           return s;
         });
       });
@@ -339,7 +340,7 @@
   var FORMS = {
     voucher: { title: 'Petty voucher', photos: [['voucher', 'Voucher (photo or PDF)', true], ['bill', 'Bill (photo or PDF, if any)', false]] },
     dueBill: { title: 'Due bill', photos: [['bill', 'Bill (photo or PDF)', false]] },
-    dailyCash: { title: 'Daily cash', photos: [] },
+    dailyCash: { title: 'Daily cash', photos: [['slip', 'Bank deposit slip (photo or PDF)', false]] },
     reimburse: { title: 'Imprest received', photos: [['proof', 'Proof (photo or PDF, optional)', false]] }
   };
 
@@ -451,10 +452,11 @@
       Object.keys(photos).forEach(function (k) { stored[k] = { blob: photos[k].blob, mime: photos[k].mime }; });
       OM.sync.enqueue(type, payload, stored).then(function () {
         toast('Saved on phone ✓ Uploading…');
-        if (newVendor && isManager()) {
-          OM.api.call('addListValue', { type: 'VENDOR', value: newVendor, outletId: '' }).then(function (lists) {
-            state.boot.lists = lists; OM.db.put('kv', state.boot, 'boot');
-          }).catch(function () { /* vendor is saved on the entry itself; list update can wait */ });
+        if (newVendor) {
+          // Show it in this outlet's drop-down straight away (even offline); the server adds it for good on upload.
+          var vl = state.boot.lists.VENDOR = state.boot.lists.VENDOR || [];
+          var known = vl.some(function (l) { return l.active && String(l.value).toLowerCase() === newVendor.toLowerCase() && (!l.outletId || l.outletId === o.id); });
+          if (!known) { vl.push({ value: newVendor, outletId: o.id, active: true }); OM.db.put('kv', state.boot, 'boot'); }
         }
         if (type === 'reimburse') state.reimbursePrefill = null;
         location.hash = type === 'reimburse' ? '#/imprest' : '#/home';
@@ -568,7 +570,8 @@
       html = data.dailyCash.length ? data.dailyCash.map(function (d) {
         return '<div class="item"><div class="main"><b>' + esc(d.Date) + '</b><div class="sub">Added ' + inr(d.Cash_Added_For_Banking) +
           ' · Collected ' + inr(d.Cash_Collected) + ' · Deposit ' + inr(d.Deposit) + '</div>' +
-          (d.Remarks ? '<div class="sub">' + esc(d.Remarks) + '</div>' : '') + '<div class="sub">' + esc(d.Submitted_By) + '</div></div></div>';
+          (d.Remarks ? '<div class="sub">' + esc(d.Remarks) + '</div>' : '') + '<div class="sub">' + esc(d.Submitted_By) +
+          (d.Deposit_Slip_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(d.Deposit_Slip_URL) + '">deposit slip</a>' : '') + '</div></div></div>';
       }).join('') : '<div class="empty">No daily cash entries</div>';
     } else {
       var month = today().slice(0, 7);

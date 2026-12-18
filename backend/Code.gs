@@ -46,7 +46,8 @@ var SCHEMA = {
                'Bill_No', 'Bill_Photo_URL', 'Note', 'Submitted_By', 'Created_On_Device', 'Synced_At',
                'Status', 'Paid_On', 'Paid_By'],
   Daily_Cash: ['Entry_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Cash_Added_For_Banking',
-               'Cash_Collected', 'Deposit', 'Remarks', 'Submitted_By', 'Created_On_Device', 'Synced_At'],
+               'Cash_Collected', 'Deposit', 'Remarks', 'Submitted_By', 'Created_On_Device', 'Synced_At',
+               'Deposit_Slip_URL'],
   Imprest_Reimbursements: ['Reimb_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Amount_INR', 'Mode',
                'Ref_No', 'Note', 'Proof_URL', 'Submitted_By', 'Created_On_Device', 'Synced_At'],
   Settings:   ['Key', 'Value'],
@@ -495,7 +496,7 @@ function submitDailyCash_(d, user) {
       Cash_Collected: requireNumber_(d.cashCollected, 'Cash collected'),
       Deposit: requireNumber_(d.deposit, 'Deposit'), Remarks: clean_(d.remarks)
     };
-  }, {});
+  }, { slip: 'Deposit_Slip_URL' });
 }
 
 function submitReimbursement_(d, user) {
@@ -561,12 +562,30 @@ function saveRecord_(sheetName, prefix, d, user, buildFields, photoColumns) {
     row.Created_On_Device = clean_(d.createdAt);
     row.Synced_At = nowStamp_();
     appendObj_(sheetName, row);
+    if (row.Vendor_Name) rememberVendor_(String(row.Vendor_Name), row.Outlet_ID);
     SpreadsheetApp.flush();
     log_('INFO', sheetName, user.Username, 'Saved ' + id, '');
     return { id: id, duplicate: false, record: publicRecord_(row) };
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * Every vendor used on a voucher or due bill joins that outlet's vendor drop-down,
+ * whoever typed it (staff too), so nobody has to type it again. Caller holds the lock.
+ */
+function rememberVendor_(value, outletId) {
+  value = clean_(value);
+  if (!value) return;
+  var lower = value.toLowerCase();
+  var hit = readAll_('Lists').filter(function (l) {
+    return l.Type === 'VENDOR' && String(l.Value).toLowerCase() === lower &&
+      (!String(l.Outlet_ID || '') || String(l.Outlet_ID) === String(outletId));
+  });
+  if (hit.some(function (l) { return isTrue_(l.Active); })) return;
+  if (hit.length) { updateRow_('Lists', hit[0]._row, { Active: 'TRUE' }); return; }
+  appendObj_('Lists', { Type: 'VENDOR', Value: value, Outlet_ID: String(outletId), Active: 'TRUE' });
 }
 
 /** Per outlet, per month running number: VCH-VJN-202612-001 */

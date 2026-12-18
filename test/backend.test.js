@@ -246,4 +246,25 @@ ok('imprest: fixed float, spend, reimburse, ledger and register sheet', () => {
   assert.strictEqual(Object.keys(g.__state.books).length, 2);
 });
 
+ok('deposit slip saves on daily cash; new vendors join the outlet drop-down for staff too', () => {
+  const imp = g.readAll_('Outlets').find((o) => o.Outlet_Code === 'IMP');
+  const r = g.post({ action: 'submitDailyCash', token: A(), data: { clientId: 'slipslip-1', outletId: imp.Outlet_ID, date: today,
+    cashAdded: 500, cashCollected: 500, deposit: 1000, photos: { slip: { data: tinyJpeg, mime: 'image/jpeg' } } } });
+  assert(r.ok, JSON.stringify(r));
+  const row = g.readAll_('Daily_Cash').find((x) => x.Client_ID === 'slipslip-1');
+  assert(/^https:\/\/drive/.test(row.Deposit_Slip_URL), row.Deposit_Slip_URL);
+
+  const st = g.post({ action: 'login', data: { username: 'usha2', password: 'pass1' } });
+  const usnId = st.data.bootstrap.outlets[0].id;
+  const v = (cid, vendor) => g.post({ action: 'submitVoucher', token: st.data.token, data: { clientId: cid, outletId: usnId, date: today,
+    vendor, amount: 10, photos: { voucher: { data: tinyJpeg, mime: 'image/jpeg' } } } });
+  assert(v('vendvend-1', 'Sharma Dairy').ok);
+  assert(v('vendvend-2', 'sharma dairy').ok, 'same vendor, other case');
+  const rows = g.readAll_('Lists').filter((l) => l.Type === 'VENDOR' && String(l.Value).toLowerCase() === 'sharma dairy');
+  assert.strictEqual(rows.length, 1, 'added once');
+  assert.strictEqual(String(rows[0].Outlet_ID), usnId);
+  const boot = g.post({ action: 'bootstrap', token: st.data.token, data: {} }).data;
+  assert(boot.lists.VENDOR.some((l) => l.value === 'Sharma Dairy' && l.outletId === usnId && l.active));
+});
+
 console.log('\n' + pass + ' backend checks passed');
