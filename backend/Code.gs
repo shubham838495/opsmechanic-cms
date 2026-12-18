@@ -464,7 +464,6 @@ function submitVoucher_(d, user) {
   return saveRecord_('Vouchers', 'VCH', d, user, function (outlet) {
     var amount = requireAmount_(d.amount);
     if (!d.vendor) fail_('VALIDATION', 'Vendor is required.');
-    if (!d.category) fail_('VALIDATION', 'Category is required.');
     if (!d.photos || !d.photos.voucher) fail_('VALIDATION', 'Voucher photo or PDF is required.');
     return {
       Date: requireDate_(d.date), Vendor_Name: clean_(d.vendor), Category: clean_(d.category),
@@ -907,7 +906,7 @@ function imprestLedger_(outlet, month, data) {
     spent += l.spent;
     if (l.kind === 'OUT') {
       if (!l.spent) otherPaid += l.amount;
-      var c = l.category || 'Uncategorised';
+      var c = l.category || l.party || 'Other';
       byCategory[c] = round2_((byCategory[c] || 0) + l.amount);
     }
   });
@@ -977,7 +976,7 @@ function writeImprestSheet_(book, L, company) {
   L.lines.forEach(function (l) {
     var r = [l.date, l.ref, l.party, l.desc, l.kind === 'IN' ? '' : l.mode,
              l.received || '', l.spent || '', l.balance];
-    cats.forEach(function (c) { r.push(l.kind === 'OUT' && (l.category || 'Uncategorised') === c ? l.amount : ''); });
+    cats.forEach(function (c) { r.push(l.kind === 'OUT' && (l.category || l.party || 'Other') === c ? l.amount : ''); });
     r.push(l.url);
     rows.push(pad(r));
   });
@@ -1150,7 +1149,7 @@ function sendReportTo_(u, freq) {
     var id = String(o.Outlet_ID);
     var v = vouchers.filter(function (r) { return String(r.Outlet_ID) === id && inPeriod(r); });
     var total = v.reduce(function (s, r) { return s + Number(r.Amount_INR || 0); }, 0);
-    v.forEach(function (r) { catTotals[r.Category] = (catTotals[r.Category] || 0) + Number(r.Amount_INR || 0); });
+    v.forEach(function (r) { var c = r.Vendor_Name || 'Other'; catTotals[c] = (catTotals[c] || 0) + Number(r.Amount_INR || 0); });
     var due = dues.filter(function (r) { return String(r.Outlet_ID) === id && r.Status === 'DUE'; });
     var dueTotal = due.reduce(function (s, r) { return s + Number(r.Amount_INR || 0); }, 0);
     var cashDays = cash.filter(function (r) { return String(r.Outlet_ID) === id && inPeriod(r); }).length;
@@ -1168,7 +1167,7 @@ function sendReportTo_(u, freq) {
     '<p style="font-size:18px"><b>Total petty expense: ' + money(grand) + '</b></p>' +
     '<table style="border-collapse:collapse;width:100%;font-size:14px"><tr>' + th('Outlet') + th('Vouchers') + th('Amount') + th('Due now') + th('Daily cash days') + '</tr>' +
     (rows || '<tr>' + td('No outlets') + '</tr>') + '</table>' +
-    (catRows ? '<h3 style="margin:20px 0 6px">By category</h3><table style="border-collapse:collapse;width:100%;font-size:14px">' + catRows + '</table>' : '') +
+    (catRows ? '<h3 style="margin:20px 0 6px">By vendor</h3><table style="border-collapse:collapse;width:100%;font-size:14px">' + catRows + '</table>' : '') +
     '<p style="color:#64748b;font-size:12px;margin-top:20px">' + APP_NAME + ' · change how often you get this in the app: More → Email reports.</p></div>';
   MailApp.sendEmail({ to: String(u.Email), subject: APP_NAME + ' — ' + label + ' report ' + range, htmlBody: html,
                       body: label + ' petty cash report ' + range + '. Total: ' + money(grand) + '. Open in an email app that shows HTML for the full table.' });

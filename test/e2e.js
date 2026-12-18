@@ -32,7 +32,7 @@ const { start } = require('./server');
   await page.click('text=Petty voucher');
   await page.selectOption('#vendor', '__new');
   await page.fill('#vendorNew', 'Milk Dairy');
-  await page.selectOption('#category', 'Milk');
+  
   await page.fill('#amount', '1180');
   await page.fill('#description', '20 L milk');
   await page.setInputFiles('[data-file-gal="voucher"]', path.join(__dirname, '../web/icons/icon-512.png'));

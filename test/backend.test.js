@@ -222,6 +222,10 @@ ok('imprest: fixed float, spend, reimburse, ledger and register sheet', () => {
   assert.strictEqual(g.post({ action: 'imprest', token: st.data.token, data: { outletId: imp.id, month } }).code, 'FORBIDDEN');
   assert(g.post({ action: 'imprest', token: st.data.token, data: { outletId: usn(), month } }).ok);
   assert.strictEqual(g.post({ action: 'imprest', token: A(), data: { outletId: imp.id, month: '2026-13' } }).code, 'VALIDATION');
+  // No category any more: voucher saves, and its head falls back to the vendor name.
+  const nc = g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'nocatnoc-1', outletId: imp.id, date: today, vendor: 'Ice Co', amount: 40, paymentMode: 'Imprest Cash', photos } });
+  assert(nc.ok, JSON.stringify(nc));
+  assert.strictEqual(g.post({ action: 'imprest', token: A(), data: { outletId: imp.id, month } }).data.byCategory['Ice Co'], 40);
 
   const b = g.post({ action: 'buildImprestSheet', token: A(), data: { outletId: 'ALL', month } });
   assert(b.ok, JSON.stringify(b));
@@ -231,9 +235,9 @@ ok('imprest: fixed float, spend, reimburse, ledger and register sheet', () => {
   assert(!book.getSheetByName('Sheet1'));
   const rows = book.getSheetByName('IMP ' + month).rows;
   const total = rows.find((x) => x[0] === 'TOTAL');
-  assert.deepStrictEqual(total.slice(5, 9), [1000, 300, 19700, 500]);
-  assert.strictEqual(rows[4][8], 'MILK');
-  assert.strictEqual(rows.find((x) => /^To reimburse/.test(x[0]))[7], 300);
+  assert.deepStrictEqual(total.slice(5, 7), [1000, 340]);
+  assert(rows[4].indexOf('MILK') > 7 && rows[4].indexOf('ICE CO') > 7);
+  assert.strictEqual(rows.find((x) => /^To reimburse/.test(x[0]))[7], 340);
 
   // Building again rewrites the tab instead of adding rows; daily refresh reuses the same file.
   g.post({ action: 'buildImprestSheet', token: A(), data: { outletId: imp.id, month } });

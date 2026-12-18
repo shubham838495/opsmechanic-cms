@@ -1,5 +1,5 @@
 /* Outlet CMS — service worker: offline app shell + background upload. */
-var VERSION = 'om-cms-v4';
+var VERSION = 'om-cms-v5';
 var SHELL = ['./', 'index.html', 'styles.css', 'config.js', 'js/core.js', 'js/app.js',
   'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
