@@ -359,6 +359,8 @@
     var body = '<label for="date">Date <span class="req">*</span></label><input id="date" type="date" required max="' + today() + '" value="' + today() + '">';
     if (type === 'voucher') {
       body += vendorField() +
+        '<label for="category">Category (optional)</label><select id="category"><option value="">— None —</option>' +
+        listFor('CATEGORY').map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') + '</select>' +
         '<label for="amount">Amount (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
         '<label for="description">Bill description</label><input id="description" placeholder="e.g. 20 L milk">' +
         '<div class="row"><div><label for="billRef">Bill ref no.</label><input id="billRef"></div>' +
@@ -413,6 +415,7 @@
 
       var newVendor = '';
       if (type === 'voucher' || type === 'dueBill') {
+        if (type === 'voucher') payload.category = val('category');
         payload.vendor = vSel.value === '__new' ? val('vendorNew') : vSel.value;
         if (vSel.value === '__new') newVendor = payload.vendor;
         if (!payload.vendor) errors.push('Pick or type a vendor.');
@@ -572,7 +575,7 @@
       var byCat = {};
       var mTotal = 0;
       data.vouchers.filter(function (v) { return String(v.Date).slice(0, 7) === month; }).forEach(function (v) {
-        var c = v.Vendor_Name || 'Other';
+        var c = v.Category || v.Vendor_Name || 'Other';
         byCat[c] = (byCat[c] || 0) + Number(v.Amount_INR || 0);
         mTotal += Number(v.Amount_INR || 0);
       });
@@ -686,7 +689,7 @@
       (isAdmin() ? '<div class="card"><h2>Admin</h2>' +
         '<a class="btn light" href="#/admin/outlets">🏪 Outlets</a>' +
         '<a class="btn light" href="#/admin/users">👤 Users & logins</a>' +
-        '<a class="btn light" href="#/admin/lists">📋 Vendors & payment modes</a>' +
+        '<a class="btn light" href="#/admin/lists">📋 Vendors, categories, payment modes</a>' +
         '<a class="btn light" href="#/admin/settings">⚙ Settings & share link</a></div>' : '') +
       '<div class="card"><button class="btn light" id="refresh">↻ Refresh outlets & lists</button>' +
       '<button class="btn danger" id="logout">Log out</button>' +
@@ -721,7 +724,7 @@
   function viewReports() {
     var u = state.boot.user;
     $app.innerHTML = header('Email reports', { back: '#/more', sub: false }) +
-      '<form class="card" id="rf"><p class="muted">Get a summary of vouchers, amounts by vendor, bills still due and missing daily cash days for ' +
+      '<form class="card" id="rf"><p class="muted">Get a summary of vouchers, amounts by expense head, bills still due and missing daily cash days for ' +
       (u.role === 'ADMIN' ? 'all outlets' : 'your outlets') + '.</p>' +
       '<label>Your email</label><input id="ue" type="email" value="' + esc(u.email || '') + '" placeholder="name@example.com">' +
       '<label>How often</label><select id="ufq">' + [['OFF','Off'],['DAILY','Daily'],['WEEKLY','Weekly (Mondays)'],['MONTHLY','Monthly (1st)']].map(function (f) {
@@ -854,7 +857,7 @@
   function viewAdminLists() {
     var items = (state.boot.lists[listTab] || []).slice().sort(function (a, b) { return a.value.localeCompare(b.value); });
     $app.innerHTML = header('Lists', { back: '#/more', sub: false }) +
-      '<div class="seg">' + [['VENDOR', 'Vendors'], ['PAYMENT_MODE', 'Payment modes']].map(function (t) {
+      '<div class="seg">' + [['VENDOR', 'Vendors'], ['CATEGORY', 'Categories'], ['PAYMENT_MODE', 'Payment modes']].map(function (t) {
         return '<button data-l="' + t[0] + '" class="' + (listTab === t[0] ? 'on' : '') + '">' + t[1] + '</button>';
       }).join('') + '</div>' +
       '<form class="card" id="lf"><div class="row"><input id="lv" placeholder="Add new…" required><button class="btn sm accent" style="flex:0 0 auto">Add</button></div></form>' +

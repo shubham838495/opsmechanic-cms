@@ -1149,7 +1149,7 @@ function sendReportTo_(u, freq) {
     var id = String(o.Outlet_ID);
     var v = vouchers.filter(function (r) { return String(r.Outlet_ID) === id && inPeriod(r); });
     var total = v.reduce(function (s, r) { return s + Number(r.Amount_INR || 0); }, 0);
-    v.forEach(function (r) { var c = r.Vendor_Name || 'Other'; catTotals[c] = (catTotals[c] || 0) + Number(r.Amount_INR || 0); });
+    v.forEach(function (r) { var c = r.Category || r.Vendor_Name || 'Other'; catTotals[c] = (catTotals[c] || 0) + Number(r.Amount_INR || 0); });
     var due = dues.filter(function (r) { return String(r.Outlet_ID) === id && r.Status === 'DUE'; });
     var dueTotal = due.reduce(function (s, r) { return s + Number(r.Amount_INR || 0); }, 0);
     var cashDays = cash.filter(function (r) { return String(r.Outlet_ID) === id && inPeriod(r); }).length;
@@ -1167,7 +1167,7 @@ function sendReportTo_(u, freq) {
     '<p style="font-size:18px"><b>Total petty expense: ' + money(grand) + '</b></p>' +
     '<table style="border-collapse:collapse;width:100%;font-size:14px"><tr>' + th('Outlet') + th('Vouchers') + th('Amount') + th('Due now') + th('Daily cash days') + '</tr>' +
     (rows || '<tr>' + td('No outlets') + '</tr>') + '</table>' +
-    (catRows ? '<h3 style="margin:20px 0 6px">By vendor</h3><table style="border-collapse:collapse;width:100%;font-size:14px">' + catRows + '</table>' : '') +
+    (catRows ? '<h3 style="margin:20px 0 6px">By expense head</h3><table style="border-collapse:collapse;width:100%;font-size:14px">' + catRows + '</table>' : '') +
     '<p style="color:#64748b;font-size:12px;margin-top:20px">' + APP_NAME + ' · change how often you get this in the app: More → Email reports.</p></div>';
   MailApp.sendEmail({ to: String(u.Email), subject: APP_NAME + ' — ' + label + ' report ' + range, htmlBody: html,
                       body: label + ' petty cash report ' + range + '. Total: ' + money(grand) + '. Open in an email app that shows HTML for the full table.' });
