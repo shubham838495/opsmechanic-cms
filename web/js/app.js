@@ -111,10 +111,15 @@
     return '<label>' + esc(label) + (required ? ' <span class="req">*</span>' : '') + '</label>' +
       '<div class="photo" id="ph-' + key + '"><div class="prev"></div><div class="pick">' +
       '<button type="button" class="btn sm accent" data-cam="' + key + '">📷 Camera</button>' +
-      '<button type="button" class="btn sm light" data-gal="' + key + '">🖼 Gallery</button></div>' +
+      '<button type="button" class="btn sm light" data-gal="' + key + '">🖼 Gallery</button>' +
+      '<button type="button" class="btn sm light" data-doc="' + key + '">📄 File / PDF</button></div>' +
       '<input type="file" accept="image/*" capture="environment" data-file-cam="' + key + '">' +
-      '<input type="file" accept="image/*" data-file-gal="' + key + '"></div>';
+      '<input type="file" accept="image/*" data-file-gal="' + key + '">' +
+      '<input type="file" accept="image/*,application/pdf,.pdf" data-file-doc="' + key + '"></div>';
   }
+
+  var MAX_PDF_BYTES = 8 * 1024 * 1024;
+  function isPdf(f) { return f.type === 'application/pdf' || /\.pdf$/i.test(f.name || ''); }
 
   function bindPhotos(photos) {
     $app.querySelectorAll('[data-cam]').forEach(function (b) {
@@ -123,19 +128,29 @@
     $app.querySelectorAll('[data-gal]').forEach(function (b) {
       b.onclick = function () { $app.querySelector('[data-file-gal="' + b.dataset.gal + '"]').click(); };
     });
+    $app.querySelectorAll('[data-doc]').forEach(function (b) {
+      b.onclick = function () { $app.querySelector('[data-file-doc="' + b.dataset.doc + '"]').click(); };
+    });
     $app.querySelectorAll('input[type=file]').forEach(function (inp) {
       inp.onchange = function () {
-        var key = inp.dataset.fileCam || inp.dataset.fileGal;
+        var key = inp.dataset.fileCam || inp.dataset.fileGal || inp.dataset.fileDoc;
         var f = inp.files && inp.files[0];
         if (!f) return;
         var box = document.querySelector('#ph-' + key + ' .prev');
+        inp.value = '';
+        if (isPdf(f)) {
+          if (f.size > MAX_PDF_BYTES) { box.innerHTML = '<div class="err">PDF is too large (max 8 MB).</div>'; return; }
+          photos[key] = { blob: f, mime: 'application/pdf' };
+          box.innerHTML = '<div class="doc">📄</div><div class="meta">' + esc(f.name || 'document.pdf') + ' · ' +
+            Math.round(f.size / 1024) + ' KB · ready</div>';
+          return;
+        }
         box.innerHTML = '<div class="meta">Processing…</div>';
         compress(f).then(function (p) {
           photos[key] = p;
           var u = URL.createObjectURL(p.blob);
           box.innerHTML = '<img src="' + u + '" alt=""><div class="meta">' + Math.round(p.blob.size / 1024) + ' KB · ready</div>';
         }, function (e) { box.innerHTML = '<div class="err">' + esc(e.message) + '</div>'; });
-        inp.value = '';
       };
     });
   }
@@ -283,8 +298,8 @@
   // ───────────── entry forms ─────────────
 
   var FORMS = {
-    voucher: { title: 'Petty voucher', photos: [['voucher', 'Voucher photo', true], ['bill', 'Bill photo (if any)', false]] },
-    dueBill: { title: 'Due bill', photos: [['bill', 'Bill photo', false]] },
+    voucher: { title: 'Petty voucher', photos: [['voucher', 'Voucher (photo or PDF)', true], ['bill', 'Bill (photo or PDF, if any)', false]] },
+    dueBill: { title: 'Due bill', photos: [['bill', 'Bill (photo or PDF)', false]] },
     dailyCash: { title: 'Daily cash', photos: [] }
   };
 
@@ -363,7 +378,7 @@
         payload.billRef = val('billRef');
         payload.paymentMode = val('paymentMode');
         if (!payload.category) errors.push('Pick a category.');
-        if (!photos.voucher) errors.push('Add the voucher photo.');
+        if (!photos.voucher) errors.push('Add the voucher photo or PDF.');
       } else if (type === 'dueBill') {
         payload.billNo = val('billNo');
         payload.note = val('note');

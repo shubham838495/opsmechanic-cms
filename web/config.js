@@ -5,5 +5,5 @@
  */
 self.OM_CONFIG = {
   appName: 'Ops Mechanic CMS',
-  apiUrl: ''
+  apiUrl: 'https://script.google.com/macros/s/AKfycbwZTVsQ21PVAEQ3-cmr7nT2FjNYmvLfVzBe1JrkXEfInQdgmE0mZgij5pf4mm17aG9D/exec'
 };

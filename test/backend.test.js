@@ -170,4 +170,16 @@ ok('server errors are logged as ERROR', () => {
   assert(g.readAll_('Logs').length > 5);
 });
 
+ok('PDF voucher saves as .pdf; other file types refused', () => {
+  const tinyPdf = Buffer.from('%PDF-1.4\n%%EOF\n').toString('base64');
+  const base = { outletId: usn(), date: today, vendor: 'Gas', category: 'Milk', amount: 50 };
+  const r = g.post({ action: 'submitVoucher', token: A(), data: Object.assign({ clientId: 'pdfpdfpd-1111' }, base,
+    { photos: { voucher: { data: tinyPdf, mime: 'application/pdf' } } }) });
+  assert(r.ok, JSON.stringify(r));
+  assert(/\.pdf$/.test(g.__state.files[g.__state.files.length - 1].name));
+  const bad = g.post({ action: 'submitVoucher', token: A(), data: Object.assign({ clientId: 'gifgifgi-1111' }, base,
+    { photos: { voucher: { data: tinyPdf, mime: 'image/gif' } } }) });
+  assert.strictEqual(bad.code, 'VALIDATION');
+});
+
 console.log('\n' + pass + ' backend checks passed');

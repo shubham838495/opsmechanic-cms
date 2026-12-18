@@ -453,7 +453,7 @@ function submitVoucher_(d, user) {
     var amount = requireAmount_(d.amount);
     if (!d.vendor) fail_('VALIDATION', 'Vendor is required.');
     if (!d.category) fail_('VALIDATION', 'Category is required.');
-    if (!d.photos || !d.photos.voucher) fail_('VALIDATION', 'Voucher photo is required.');
+    if (!d.photos || !d.photos.voucher) fail_('VALIDATION', 'Voucher photo or PDF is required.');
     return {
       Date: requireDate_(d.date), Vendor_Name: clean_(d.vendor), Category: clean_(d.category),
       Description: clean_(d.description), Amount_INR: amount, Bill_Ref_No: clean_(d.billRef),
@@ -558,13 +558,13 @@ function nextId_(prefix, outletCode, date) {
 }
 
 function savePhoto_(photo, outlet, date, baseName) {
-  if (!photo.data) fail_('VALIDATION', 'Photo is empty. Take the photo again.');
+  if (!photo.data) fail_('VALIDATION', 'File is empty. Add it again.');
   var mime = String(photo.mime || 'image/jpeg');
-  if (!/^image\/(jpeg|png|webp)$/.test(mime)) fail_('VALIDATION', 'Photo must be JPG, PNG or WEBP.');
+  if (!/^(image\/(jpeg|png|webp)|application\/pdf)$/.test(mime)) fail_('VALIDATION', 'File must be a JPG, PNG, WEBP photo or a PDF.');
   var bytes = Utilities.base64Decode(photo.data);
-  if (bytes.length > MAX_PHOTO_BYTES) fail_('VALIDATION', 'Photo is too large (max 8 MB).');
+  if (bytes.length > MAX_PHOTO_BYTES) fail_('VALIDATION', 'File is too large (max 8 MB).');
   var folder = subFolder_(subFolder_(rootPhotoFolder_(), outlet.Outlet_Code + ' — ' + outlet.Outlet_Name), String(date).slice(0, 7));
-  var ext = mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : '.jpg';
+  var ext = mime === 'application/pdf' ? '.pdf' : mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : '.jpg';
   return folder.createFile(Utilities.newBlob(bytes, mime, baseName + ext));
 }
 
