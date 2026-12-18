@@ -249,10 +249,11 @@ ok('imprest: fixed float, spend, reimburse, ledger and register sheet', () => {
 ok('deposit slip saves on daily cash; new vendors join the outlet drop-down for staff too', () => {
   const imp = g.readAll_('Outlets').find((o) => o.Outlet_Code === 'IMP');
   const r = g.post({ action: 'submitDailyCash', token: A(), data: { clientId: 'slipslip-1', outletId: imp.Outlet_ID, date: today,
-    cashAdded: 500, cashCollected: 500, deposit: 1000, photos: { slip: { data: tinyJpeg, mime: 'image/jpeg' } } } });
+    cashAdded: 500, deposit: 1000, photos: { slip: { data: tinyJpeg, mime: 'image/jpeg' } } } });
   assert(r.ok, JSON.stringify(r));
   const row = g.readAll_('Daily_Cash').find((x) => x.Client_ID === 'slipslip-1');
   assert(/^https:\/\/drive/.test(row.Deposit_Slip_URL), row.Deposit_Slip_URL);
+  assert.strictEqual(Number(row.Cash_Collected), 500, 'cash collected = cash added when not asked');
 
   const st = g.post({ action: 'login', data: { username: 'usha2', password: 'pass1' } });
   const usnId = st.data.bootstrap.outlets[0].id;

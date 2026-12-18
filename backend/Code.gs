@@ -494,9 +494,11 @@ function submitDailyCash_(d, user) {
       return String(r.Outlet_ID) === String(outlet.Outlet_ID) && String(r.Date) === date;
     })[0];
     if (dup) fail_('VALIDATION', 'Daily cash for ' + date + ' is already saved for this outlet (' + dup.Entry_ID + ').');
+    var added = requireNumber_(d.cashAdded, 'Cash added for banking');
     return {
-      Date: date, Cash_Added_For_Banking: requireNumber_(d.cashAdded, 'Cash added for banking'),
-      Cash_Collected: requireNumber_(d.cashCollected, 'Cash collected'),
+      // "Cash collected" is no longer asked: it is the same as the cash added for banking.
+      Date: date, Cash_Added_For_Banking: added,
+      Cash_Collected: d.cashCollected === undefined || d.cashCollected === '' ? added : requireNumber_(d.cashCollected, 'Cash collected'),
       Deposit: requireNumber_(d.deposit, 'Deposit'), Remarks: clean_(d.remarks)
     };
   }, { slip: 'Deposit_Slip_URL' });

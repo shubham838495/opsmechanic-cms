@@ -470,7 +470,6 @@
         '<label for="note">Note</label><textarea id="note" placeholder="e.g. Reimbursement for 1–15 Dec"></textarea>';
     } else {
       body += '<label for="cashAdded">Daily cash added for banking (₹)</label><input id="cashAdded" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
-        '<label for="cashCollected">Cash collected (₹)</label><input id="cashCollected" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
         '<label for="deposit">Deposit (₹)</label><input id="deposit" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
         '<label for="remarks">Remarks</label><textarea id="remarks"></textarea>';
     }
@@ -526,10 +525,9 @@
         if (!(Number(payload.amount) > 0)) errors.push('Enter an amount more than 0.');
       } else {
         payload.cashAdded = val('cashAdded') || '0';
-        payload.cashCollected = val('cashCollected') || '0';
         payload.deposit = val('deposit') || '0';
         payload.remarks = val('remarks');
-        ['cashAdded', 'cashCollected', 'deposit'].forEach(function (k) { if (Number(payload[k]) < 0) errors.push('Amounts cannot be negative.'); });
+        ['cashAdded', 'deposit'].forEach(function (k) { if (Number(payload[k]) < 0) errors.push('Amounts cannot be negative.'); });
       }
       if (errors.length) { errBox.innerHTML = errors.map(esc).join('<br>'); return; }
 
@@ -660,7 +658,7 @@
     } else if (histTab === 'daily') {
       html = data.dailyCash.length ? data.dailyCash.map(function (d) {
         return '<div class="item"><div class="main"><b>' + esc(d.Date) + '</b><div class="sub">Added ' + inr(d.Cash_Added_For_Banking) +
-          ' · Collected ' + inr(d.Cash_Collected) + ' · Deposit ' + inr(d.Deposit) + '</div>' +
+          ' · Deposit ' + inr(d.Deposit) + '</div>' +
           (d.Remarks ? '<div class="sub">' + esc(d.Remarks) + '</div>' : '') + '<div class="sub">' + esc(d.Submitted_By) +
           (d.Deposit_Slip_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(d.Deposit_Slip_URL) + '">deposit slip</a>' : '') + '</div>' +
           (!d.Deposit_Slip_URL && Number(d.Deposit) > 0 ? '<div class="sub" style="margin-top:6px">' + addPhotoBtn('dailyCash', d.Entry_ID, 'slip', d.Outlet_ID) + '</div>' : '') + '</div></div>';
