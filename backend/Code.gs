@@ -1,5 +1,5 @@
 /**
- * Ops Mechanic CMS — backend (Google Apps Script web app).
+ * Outlet CMS — backend (Google Apps Script web app).
  *
  * The PWA (web/) talks to this script over HTTPS. This script:
  *   - owns the database spreadsheet and the photo folder, both in YOUR Drive
@@ -14,7 +14,7 @@
 
 // ───────────────────────── constants ─────────────────────────
 
-var APP_NAME = 'Ops Mechanic CMS';
+var APP_NAME = 'Outlet CMS';
 var TZ = 'Asia/Kolkata';
 var TOKEN_DAYS = 30;            // a phone stays logged in (and can work offline) this long
 var HASH_ROUNDS = 200;          // password hashing rounds

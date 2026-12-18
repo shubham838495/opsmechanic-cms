@@ -1,5 +1,5 @@
 /*
- * Ops Mechanic CMS — offline core.
+ * Outlet CMS — offline core.
  * Loaded by the page AND by the service worker (importScripts), so it uses no DOM.
  *
  *   OM.db      tiny IndexedDB wrapper  (stores: kv, outbox, cache)

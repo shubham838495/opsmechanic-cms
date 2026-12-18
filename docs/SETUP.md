@@ -2,7 +2,7 @@
 
 ## 1. Backend (Google Apps Script) — makes the server URL
 
-1. Open <https://script.google.com> → **New project**. Name it `Ops Mechanic CMS`.
+1. Open <https://script.google.com> → **New project**. Name it `Outlet CMS`.
 2. Delete everything in `Code.gs`, paste the whole of `backend/Code.gs`, press **Save**.
    *(Optional)* Fill `FIRST_RUN_OUTLETS` near the top to create outlets and their logins automatically.
 3. In the toolbar function list pick **setup** → **Run** → allow the permissions
@@ -40,6 +40,6 @@ Tick **Enforce HTTPS** once it appears.
 
 ## Where things are
 
-- Data: Google Sheet `Ops Mechanic CMS — Data` (tabs: Outlets, Users, Lists, Vouchers, Due_Bills, Daily_Cash, Settings, Logs)
-- Photos: Drive folder `Ops Mechanic CMS — Photos` (private to you)
+- Data: Google Sheet `Outlet CMS — Data` (tabs: Outlets, Users, Lists, Vouchers, Due_Bills, Daily_Cash, Settings, Logs)
+- Photos: Drive folder `Outlet CMS — Photos` (private to you)
 - Forgot admin password: in the Apps Script editor run **resetAdminPassword** and read the log.

@@ -1,4 +1,4 @@
-# Ops Mechanic CMS
+# Outlet CMS
 
 Cash management for multi-outlet F&B and retail: petty vouchers, due bills and
 daily cash, with bill photos. Installable PWA. **Works offline**: entries and

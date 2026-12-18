@@ -1,4 +1,4 @@
-/* Ops Mechanic CMS — app UI. Plain JS, no build step. */
+/* Outlet CMS — app UI. Plain JS, no build step. */
 (function () {
   'use strict';
 
@@ -208,7 +208,7 @@
 
   function viewLogin() {
     document.getElementById('tabs').hidden = true;
-    var name = (self.OM_CONFIG && self.OM_CONFIG.appName) || 'Ops Mechanic CMS';
+    var name = (self.OM_CONFIG && self.OM_CONFIG.appName) || 'Outlet CMS';
     $app.innerHTML = '<div class="login"><img class="logo" src="icons/icon-192.png" alt="">' +
       '<h1>' + esc(name) + '</h1><p class="muted center">Vouchers · Due bills · Daily cash</p>' +
       '<div id="loginMsg"></div>' +
