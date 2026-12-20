@@ -380,4 +380,56 @@ ok('same entry sent twice is saved once, even if the sheet read lags behind', ()
   assert.strictEqual(g.readAll_('Due_Bills').filter((r) => r.Client_ID === 'twicetwice-1').length, 1);
 });
 
+ok('accounts: paid / unpaid filter and search', () => {
+  const o = g.readAll_('Outlets').find((x) => x.Outlet_Code === 'IMP');
+  const pic = { voucher: { data: tinyJpeg, mime: 'image/jpeg' } };
+  assert(g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'findfind-1', outletId: o.Outlet_ID, date: today, vendor: 'Zeta Farms', amount: 410, description: 'paneer 2kg', bookletNo: '9911', photos: pic } }).ok);
+  assert(g.post({ action: 'submitDueBill', token: A(), data: { clientId: 'findfind-2', outletId: o.Outlet_ID, date: today, vendor: 'Zeta Farms', amount: 900, billNo: 'ZF-77' } }).ok);
+  const bill = g.readAll_('Due_Bills').find((b) => b.Client_ID === 'findfind-2');
+  const base = { outletId: o.Outlet_ID, from: today, to: today };
+  const run = (x) => g.post({ action: 'accounts', token: A(), data: Object.assign({}, base, x) }).data;
+  assert.deepStrictEqual(run({ q: 'zeta', status: 'unpaid' }).rows.map((r) => r.id), [bill.Bill_ID]);
+  assert(run({ q: 'zeta', status: 'paid' }).rows.every((r) => r.kind === 'Voucher'));
+  assert.strictEqual(run({ q: 'paneer' }).rows.length, 1);
+  assert.strictEqual(run({ q: '9911' }).rows.length, 1, 'booklet no. is searchable');
+  assert.strictEqual(run({ q: 'zf-77' }).rows.length, 1, 'bill no. is searchable');
+  const all = run({ q: 'zeta' });
+  assert.strictEqual(all.paidTotal, 410); assert.strictEqual(all.unpaidTotal, 900);
+});
+
+ok('photos PDF comes back to the app, second time from cache', () => {
+  const o = g.readAll_('Outlets').find((x) => x.Outlet_Code === 'IMP');
+  const d = { outletId: o.Outlet_ID, from: today, to: today, q: 'zeta', type: 'vouchers' };
+  const r1 = g.post({ action: 'photosPdf', token: A(), data: d });
+  assert(r1.ok && r1.data.data && !r1.data.cached, JSON.stringify(r1).slice(0, 200));
+  const r2 = g.post({ action: 'photosPdf', token: A(), data: d });
+  assert(r2.data.cached && r2.data.url === r1.data.url);
+});
+
+ok('edit: manager and admin can correct entries, staff cannot; every change is logged', () => {
+  const o = g.readAll_('Outlets').find((x) => x.Outlet_Code === 'IMP');
+  const v = g.readAll_('Vouchers').find((x) => x.Client_ID === 'findfind-1');
+  const staff = g.post({ action: 'login', data: { username: 'usha2', password: 'pass1' } }).data.token;
+  const denied = g.post({ action: 'editRecord', token: staff, data: { kind: 'voucher', id: v.Voucher_ID, changes: { Amount_INR: 1 }, reason: 'x' } });
+  assert.strictEqual(denied.code, 'FORBIDDEN');
+  const got = g.post({ action: 'getRecord', token: A(), data: { kind: 'voucher', id: v.Voucher_ID } }).data;
+  assert.strictEqual(got.fields.Amount_INR, '410');
+  assert.strictEqual(g.post({ action: 'editRecord', token: A(), data: { kind: 'voucher', id: v.Voucher_ID, changes: { Amount_INR: 450 } } }).code, 'VALIDATION', 'reason required');
+  const e = g.post({ action: 'editRecord', token: A(), data: { kind: 'voucher', id: v.Voucher_ID, reason: 'wrong amount', changes: { Amount_INR: '450', Vendor_Name: 'Zeta Farms' } } });
+  assert(e.ok && e.data.changed && e.data.changes.length === 1, JSON.stringify(e));
+  assert.strictEqual(Number(g.readAll_('Vouchers').find((x) => x.Client_ID === 'findfind-1').Amount_INR), 450);
+  assert(g.readAll_('Logs').some((l) => l.Action === 'editRecord' && /410.*450/.test(l.Details) && /wrong amount/.test(l.Message)));
+  assert.strictEqual(g.post({ action: 'editRecord', token: A(), data: { kind: 'voucher', id: v.Voucher_ID, reason: 'x', changes: { Submitted_By: 'me' } } }).code, 'VALIDATION');
+  const bill = g.readAll_('Due_Bills').find((b) => b.Client_ID === 'findfind-2');
+  assert(g.post({ action: 'editRecord', token: A(), data: { kind: 'dueBill', id: bill.Bill_ID, reason: 'paid by cheque', changes: { Status: 'PAID' } } }).ok);
+  const nb = g.readAll_('Due_Bills').find((b) => b.Client_ID === 'findfind-2');
+  assert.strictEqual(nb.Status, 'PAID'); assert(nb.Paid_On);
+  const dc = g.readAll_('Daily_Cash')[0]; assert(dc, 'need a daily cash row');
+  if (dc) {
+    assert(g.post({ action: 'editRecord', token: A(), data: { kind: 'dailyCash', id: dc.Entry_ID, reason: 'typo', changes: { Cash_Added_For_Banking: 777 } } }).ok);
+    const ndc = g.readAll_('Daily_Cash').find((x) => x.Entry_ID === dc.Entry_ID);
+    assert.strictEqual(Number(ndc.Cash_Collected), 777);
+  }
+});
+
 console.log('\n' + pass + ' backend checks passed');

@@ -135,6 +135,8 @@ var ACTIONS = {
   submitDailyCash:  { fn: submitDailyCash_ },
   submitReimbursement: { fn: submitReimbursement_ },
   attachPhoto:      { fn: attachPhoto_ },
+  getRecord:        { fn: getRecord_, roles: ['ADMIN', 'MANAGER'] },
+  editRecord:       { fn: editRecord_, roles: ['ADMIN', 'MANAGER'] },
   accounts:         { fn: accounts_ },
   photosPdf:        { fn: photosPdf_ },
   imprest:          { fn: imprest_ },
@@ -752,6 +754,8 @@ function accounts_(d, user) {
   if (outletId !== 'ALL') requireOutletForRead_(user, outletId);
   var vendor = clean_(d.vendor).toLowerCase();
   var type = String(d.type || 'all');
+  var status = String(d.status || 'all');          // all | paid | unpaid  (vouchers are always paid)
+  var q = clean_(d.q).toLowerCase();
   function keep(r) {
     var date = String(r.Date);
     if (date < from || date > to) return false;
@@ -778,9 +782,22 @@ function accounts_(d, user) {
         billUrl: String(b.Bill_Photo_URL || ''), by: String(b.Submitted_By || '') });
     });
   }
+  rows.forEach(function (r) { r.paid = r.kind === 'Voucher' || /^Paid/.test(r.status); });
+  rows = rows.filter(function (r) {
+    if (status === 'paid' && !r.paid) return false;
+    if (status === 'unpaid' && r.paid) return false;
+    if (q && accSearchText_(r).indexOf(q) === -1) return false;
+    return true;
+  });
   rows.sort(function (a, b) { return a.date !== b.date ? (a.date < b.date ? 1 : -1) : (a.id < b.id ? 1 : -1); });
-  var total = rows.reduce(function (s, r) { return s + r.amount; }, 0);
-  return { from: from, to: to, rows: rows, total: Math.round(total * 100) / 100 };
+  var total = 0, paid = 0;
+  rows.forEach(function (r) { total += r.amount; if (r.paid) paid += r.amount; });
+  return { from: from, to: to, rows: rows, total: round2_(total), paidTotal: round2_(paid), unpaidTotal: round2_(total - paid) };
+}
+
+/** Everything a search box should match: numbers, booklet, vendor, words, outlet, amount. */
+function accSearchText_(r) {
+  return [r.id, r.booklet, r.vendor, r.category, r.description, r.ref, r.outlet, r.status, r.date, String(r.amount)].join(' ').toLowerCase();
 }
 
 // ───────────────────────── PDF of voucher / bill photos ─────────────────────────
@@ -804,6 +821,18 @@ function htmlEsc_(s) {
  */
 function photosPdf_(d, user) {
   var data = accounts_(d, user);
+  // Same filters and nothing changed since → hand back the PDF made last time (instant).
+  var sig = Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5,
+    JSON.stringify([d.outletId, d.group, data.from, data.to, d.vendor, d.type, d.status, d.q, data.rows.map(function (r) {
+      return [r.id, r.amount, r.date, r.vendor, r.status, r.voucherUrl, r.billUrl]; })])));
+  var props = PropertiesService.getScriptProperties();
+  var cached = props.getProperty('pdf_' + sig);
+  if (cached) {
+    try {
+      var old = DriveApp.getFileById(cached);
+      if (!old.isTrashed()) return pdfResult_(old, JSON.parse(props.getProperty('pdfmeta_' + sig) || '{}'), true);
+    } catch (e) { /* made again below */ }
+  }
   var by = String(d.group || 'date');
   var rows = data.rows.slice();
   if (by === 'vendor') rows.sort(function (a, b) { return a.vendor !== b.vendor ? (a.vendor < b.vendor ? -1 : 1) : (a.date < b.date ? -1 : 1); });
@@ -855,7 +884,95 @@ function photosPdf_(d, user) {
   var pdf = Utilities.newBlob(html, 'text/html', 'photos.html').getAs('application/pdf').setName(name);
   var file = subFolder_(rootPhotoFolder_(), 'Exports').createFile(pdf);
   log_('INFO', 'photosPdf', user.Username, 'Made ' + name + ' (' + photoCount + ' photos)', file.getUrl());
-  return { url: file.getUrl(), photos: photoCount, skipped: skipped, entries: rows.length };
+  var meta = { photos: photoCount, skipped: skipped, entries: rows.length };
+  props.setProperty('pdf_' + sig, file.getId());
+  props.setProperty('pdfmeta_' + sig, JSON.stringify(meta));
+  return pdfResult_(file, meta, false);
+}
+
+var PDF_INLINE_MAX = 25 * 1024 * 1024;   // send the PDF itself to the phone up to this size
+
+/** The app shows the PDF itself, so staff without access to the owner's Drive can open it too. */
+function pdfResult_(file, meta, cached) {
+  var out = { url: file.getUrl(), name: file.getName(), photos: meta.photos || 0, skipped: meta.skipped || 0,
+              entries: meta.entries || 0, cached: !!cached };
+  if (file.getSize() <= PDF_INLINE_MAX) out.data = Utilities.base64Encode(file.getBlob().getBytes());
+  return out;
+}
+
+// ───────────────────────── edit an entry (manager / admin) ─────────────────────────
+
+/** Which fields can be corrected, per entry type, and how each is checked. */
+var EDIT_FIELDS = {
+  voucher:   { Date: 'date', Vendor_Name: 'text', Category: 'opt', Description: 'opt', Amount_INR: 'amount',
+               Bill_Ref_No: 'opt', Payment_Mode: 'text', Booklet_No: 'opt' },
+  dueBill:   { Date: 'date', Vendor_Name: 'text', Amount_INR: 'amount', Bill_No: 'opt', Note: 'opt', Status: 'status' },
+  dailyCash: { Date: 'date', Cash_Added_For_Banking: 'money', Deposit: 'money', Remarks: 'opt' },
+  reimburse: { Date: 'date', Amount_INR: 'amount', Mode: 'text', Ref_No: 'opt', Note: 'opt' }
+};
+
+function editTarget_(d, user) {
+  var slot = ATTACH_SLOTS[String(d.kind)];
+  if (!slot || !EDIT_FIELDS[d.kind]) fail_('VALIDATION', 'Unknown entry type.');
+  var id = clean_(d.id);
+  var rec = findById_(slot.sheet, slot.idCol, id);
+  if (!rec) fail_('VALIDATION', 'Entry ' + id + ' not found. Refresh and try again.');
+  requireOutletForRead_(user, rec.Outlet_ID);
+  return { slot: slot, rec: rec, id: id };
+}
+
+function getRecord_(d, user) {
+  var t = editTarget_(d, user);
+  var out = { kind: d.kind, id: t.id, outletId: String(t.rec.Outlet_ID), outlet: String(t.rec.Outlet_Name), fields: {} };
+  Object.keys(EDIT_FIELDS[d.kind]).forEach(function (k) { out.fields[k] = t.rec[k] === undefined || t.rec[k] === null ? '' : String(t.rec[k]); });
+  return out;
+}
+
+function editRecord_(d, user) {
+  var changes = d.changes || {};
+  var spec = EDIT_FIELDS[String(d.kind)] || {};
+  var reason = clean_(d.reason).slice(0, 200);
+  if (!reason) fail_('VALIDATION', 'Write why it is being corrected (e.g. "wrong amount").');
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    SpreadsheetApp.flush();
+    var t = editTarget_(d, user);
+    var rec = t.rec, patch = {}, diff = [];
+    Object.keys(changes).forEach(function (k) {
+      var how = spec[k];
+      if (!how) fail_('VALIDATION', 'Field ' + k + ' cannot be changed.');
+      var v = changes[k];
+      if (how === 'date') { v = requireDate_(v); if (v > fmtDate_(new Date())) fail_('VALIDATION', 'Date cannot be in the future.'); }
+      else if (how === 'amount') { v = requireNumber_(v, 'Amount'); if (!(v > 0)) fail_('VALIDATION', 'Amount must be more than 0.'); }
+      else if (how === 'money') { v = requireNumber_(v, k.replace(/_/g, ' ')); if (v < 0) fail_('VALIDATION', 'Amounts cannot be negative.'); }
+      else if (how === 'status') { v = String(v).toUpperCase(); if (v !== 'DUE' && v !== 'PAID') fail_('VALIDATION', 'Status must be Due or Paid.'); }
+      else if (how === 'text') { v = clean_(v).slice(0, 120); if (!v) fail_('VALIDATION', k.replace(/_/g, ' ') + ' cannot be empty.'); }
+      else v = clean_(v).slice(0, 300);
+      var before = rec[k] === undefined || rec[k] === null ? '' : String(rec[k]);
+      if (String(v) === before) return;
+      patch[k] = v;
+      diff.push(k + ': "' + before + '" → "' + v + '"');
+    });
+    if (!diff.length) return { id: t.id, changed: false };
+    if (patch.Booklet_No) {
+      var used = readAll_('Vouchers').filter(function (v) {
+        return String(v.Outlet_ID) === String(rec.Outlet_ID) && String(v.Voucher_ID) !== t.id &&
+          String(v.Booklet_No || '').toLowerCase() === String(patch.Booklet_No).toLowerCase();
+      })[0];
+      if (used) fail_('VALIDATION', 'Booklet voucher no. ' + patch.Booklet_No + ' is already used on ' + used.Voucher_ID + '.');
+    }
+    if (patch.Cash_Added_For_Banking !== undefined) patch.Cash_Collected = patch.Cash_Added_For_Banking;
+    if (patch.Status === 'PAID' && rec.Status !== 'PAID') { patch.Paid_On = fmtDate_(new Date()); patch.Paid_By = user.Username; }
+    if (patch.Status === 'DUE') { patch.Paid_On = ''; patch.Paid_By = ''; }
+    if (patch.Vendor_Name) rememberVendor_(String(patch.Vendor_Name), String(rec.Outlet_ID));
+    updateRow_(t.slot.sheet, rec._row, patch);
+    SpreadsheetApp.flush();
+    log_('EDIT', 'editRecord', user.Username, 'Corrected ' + t.id + ' — ' + reason, diff.join(' | '));
+    return { id: t.id, changed: true, changes: diff };
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // ───────────────────────── history ─────────────────────────

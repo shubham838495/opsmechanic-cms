@@ -94,6 +94,7 @@ function createContext(opts) {
         const f = { name: blob.name, path: path + '/' + blob.name, bytes: blob.bytes.length, trashed: false, id: fid, blob,
           getBlob: () => blob,
           getUrl: () => 'https://drive.google.com/file/d/' + fid + '/view',
+          getId: () => fid, getName: () => blob.name, getSize: () => blob.bytes.length, isTrashed: () => f.trashed,
           setTrashed(t) { f.trashed = t; } };
         files.push(f);
         return f;
@@ -142,7 +143,7 @@ function createContext(opts) {
       createTextOutput: (s) => ({ content: s, setMimeType() { return this; } })
     },
     Utilities: {
-      DigestAlgorithm: { SHA_256: 'sha256' },
+      DigestAlgorithm: { SHA_256: 'sha256', MD5: 'md5' },
       MacAlgorithm: { HMAC_SHA_256: 'sha256' },
       getUuid: () => crypto.randomUUID(),
       computeDigest: (alg, v) => signed(crypto.createHash('sha256').update(Buffer.from(toBytes(v).map((b) => b & 255))).digest()),

@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.1.0';
+  var APP_VERSION = '1.2.0';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -202,6 +202,142 @@
     if (state.attaching && state.attaching[k]) return '<span class="pill blue">' + esc(KIND_LABEL[kind]) + ' uploading…</span> ';
     return '<button type="button" class="btn sm light addph" data-rt="' + esc(recordType) + '" data-rid="' + esc(recordId) +
       '" data-kind="' + esc(kind) + '" data-oid="' + esc(outletId || '') + '">📎 Add ' + esc(KIND_LABEL[kind]) + '</button> ';
+  }
+
+  // ───────────── correct a saved entry (manager / admin only) ─────────────
+
+  var EDIT_LABEL = {
+    Date: 'Date', Vendor_Name: 'Vendor', Category: 'Category (optional)', Description: 'Bill description', Amount_INR: 'Amount (₹)',
+    Bill_Ref_No: 'Bill ref no.', Payment_Mode: 'Paid by', Booklet_No: 'Booklet voucher no.', Bill_No: 'Bill no.', Note: 'Note',
+    Status: 'Status', Cash_Added_For_Banking: 'Cash collected (₹)', Deposit: 'Deposited in bank (₹)', Remarks: 'Remarks',
+    Mode: 'Received as', Ref_No: 'Ref / UTR no.'
+  };
+
+  function editBtn(kind, id) {
+    if (!isManager()) return '';
+    return '<button type="button" class="btn sm light edt" data-ek="' + esc(kind) + '" data-eid="' + esc(id) + '">✏ Edit</button> ';
+  }
+
+  function bindEdit(scope, after) {
+    (scope || $app).querySelectorAll('.edt').forEach(function (b) {
+      b.onclick = function () { openEditor(b.dataset.ek, b.dataset.eid, after); };
+    });
+  }
+
+  function editInput(k, v, outletId) {
+    var id = 'ed_' + k;
+    function sel(opts) {
+      var vals = opts.map(function (o) { return Array.isArray(o) ? o[0] : o; });
+      if (v && vals.indexOf(v) === -1) opts = [v].concat(opts);
+      return '<select id="' + id + '">' + opts.map(function (o) {
+        var val = Array.isArray(o) ? o[0] : o, lab = Array.isArray(o) ? o[1] : (o || '— None —');
+        return '<option value="' + esc(val) + '"' + (String(val) === String(v) ? ' selected' : '') + '>' + esc(lab) + '</option>';
+      }).join('') + '</select>';
+    }
+    var input;
+    if (k === 'Date') input = '<input id="' + id + '" type="date" max="' + today() + '" value="' + esc(v) + '">';
+    else if (/Amount|Cash_Added|Deposit/.test(k)) input = '<input id="' + id + '" type="number" inputmode="decimal" step="0.01" min="0" value="' + esc(v) + '">';
+    else if (k === 'Category') input = sel([''].concat(listFor('CATEGORY')));
+    else if (k === 'Payment_Mode') input = sel(listFor('PAYMENT_MODE'));
+    else if (k === 'Status') input = sel([['DUE', 'Due (unpaid)'], ['PAID', 'Paid']]);
+    else if (k === 'Mode') input = sel(state.boot.reimburseModes || ['From cafe cash', 'Cash', 'Bank transfer', 'UPI', 'Cheque']);
+    else if (k === 'Vendor_Name') input = '<input id="' + id + '" list="ed_vendors" value="' + esc(v) + '"><datalist id="ed_vendors">' +
+      listFor('VENDOR').map(function (x) { return '<option value="' + esc(x) + '">'; }).join('') + '</datalist>';
+    else input = '<input id="' + id + '" value="' + esc(v) + '">';
+    return '<label for="' + id + '">' + esc(EDIT_LABEL[k] || k) + '</label>' + input;
+  }
+
+  function openEditor(kind, id, after) {
+    var ov = document.createElement('div');
+    ov.className = 'sheet';
+    ov.innerHTML = '<div class="sheet-card edit-card"><h2>Correct entry</h2><p class="muted">' + esc(id) + '</p><div id="edBody" class="empty">Loading…</div></div>';
+    document.body.appendChild(ov);
+    function close() { ov.remove(); }
+    ov.addEventListener('click', function (e) { if (e.target === ov) close(); });
+    OM.api.call('getRecord', { kind: kind, id: id }).then(function (r) {
+      var keys = Object.keys(r.fields);
+      var body = ov.querySelector('#edBody');
+      body.className = '';
+      body.innerHTML = '<form id="edF">' + keys.map(function (k) { return editInput(k, r.fields[k], r.outletId); }).join('') +
+        '<label for="ed_reason">Why is it being corrected? <span class="req">*</span></label><input id="ed_reason" placeholder="e.g. wrong amount typed" required>' +
+        '<div class="err" id="edErr"></div>' +
+        '<button class="btn accent" type="submit">Save correction</button><button class="btn light" type="button" id="edX">Cancel</button>' +
+        '<p class="muted center">Every correction is recorded with your name, the old and the new value.</p></form>';
+      body.querySelector('#edX').onclick = close;
+      body.querySelector('#edF').onsubmit = function (e) {
+        e.preventDefault();
+        var changes = {};
+        keys.forEach(function (k) {
+          var el = document.getElementById('ed_' + k);
+          var v = el.value.trim();
+          if (v !== String(r.fields[k])) changes[k] = v;
+        });
+        var reason = document.getElementById('ed_reason').value.trim();
+        var err = document.getElementById('edErr');
+        if (!Object.keys(changes).length) { err.textContent = 'Nothing changed.'; return; }
+        if (!reason) { err.textContent = 'Write why it is being corrected.'; return; }
+        var btn = e.target.querySelector('button[type=submit]');
+        busy(btn, true, 'Saving…');
+        OM.api.call('editRecord', { kind: kind, id: id, changes: changes, reason: reason }).then(function (res) {
+          close();
+          toast(res.changed ? 'Corrected ✓' : 'Nothing changed');
+          if (after) after();
+        }).catch(function (x) { busy(btn, false); err.textContent = x.message; });
+      };
+    }).catch(function (x) {
+      ov.querySelector('#edBody').innerHTML = '<div class="err">' + esc(x.message) + '</div><button class="btn light" type="button">Close</button>';
+      ov.querySelector('#edBody button').onclick = close;
+    });
+  }
+
+  // ───────────── PDF shown inside the app ─────────────
+
+  /** Full-screen "making PDF" overlay with a running timer; returns {done(result), fail(err)}. */
+  function pdfProgress(title) {
+    var ov = document.createElement('div');
+    ov.className = 'pdfv';
+    ov.innerHTML = '<div class="pdfv-bar"><b>' + esc(title) + '</b><button type="button" class="btn sm light" data-x>✕ Close</button></div>' +
+      '<div class="pdfv-body"><div class="pdfv-wait"><div class="spin"></div><p id="pdfT">Making PDF… 0 s</p>' +
+      '<p class="muted">Photos are being collected from Drive. Big date ranges take up to a minute. ' +
+      'The same PDF opens instantly next time.</p></div></div>';
+    document.body.appendChild(ov);
+    var t0 = Date.now(), closed = false;
+    var timer = setInterval(function () {
+      var el = ov.querySelector('#pdfT');
+      if (el) el.textContent = 'Making PDF… ' + Math.round((Date.now() - t0) / 1000) + ' s';
+    }, 500);
+    function close() { closed = true; clearInterval(timer); ov.remove(); }
+    ov.querySelector('[data-x]').onclick = close;
+    return {
+      done: function (r) {
+        clearInterval(timer);
+        if (closed) { toast('PDF ready — saved in Drive → Exports'); return; }
+        var body = ov.querySelector('.pdfv-body');
+        var info = r.photos + ' photos · ' + r.entries + ' entries' + (r.cached ? ' · instant (already made)' : '') +
+          (r.skipped ? ' · ' + r.skipped + ' left out (max 120 — pick fewer days)' : '');
+        if (!r.data) {
+          body.innerHTML = '<div class="pdfv-wait"><p>The PDF is too big to show here.</p><a class="btn accent" target="_blank" rel="noopener" href="' + esc(r.url) + '">Open in Drive</a><p class="muted">' + esc(info) + '</p></div>';
+          return;
+        }
+        var bytes = atob(r.data), arr = new Uint8Array(bytes.length);
+        for (var i = 0; i < bytes.length; i++) arr[i] = bytes.charCodeAt(i);
+        var file = new File([arr], r.name || 'photos.pdf', { type: 'application/pdf' });
+        var url = URL.createObjectURL(file);
+        var canShare = navigator.canShare && navigator.canShare({ files: [file] });
+        // Phones (Android Chrome) cannot draw a PDF inside a page, so they get Open / Share buttons.
+        var inline = !/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+        body.innerHTML = (inline ? '<iframe class="pdfv-frame" src="' + url + '"></iframe>' :
+          '<div class="pdfv-wait"><div style="font-size:48px">📄</div><p><b>PDF ready</b></p></div>') +
+          '<div class="pdfv-tools"><a class="btn accent" href="' + url + '" download="' + esc(r.name || 'photos.pdf') + '" target="_blank">' + (inline ? '⬇ Download' : '📂 Open PDF') + '</a>' +
+          (canShare ? '<button type="button" class="btn light" data-share>📤 Share (WhatsApp, email)</button>' : '') +
+          '<p class="muted center">' + esc(info) + '</p></div>';
+        var sh = body.querySelector('[data-share]');
+        if (sh) sh.onclick = function () { navigator.share({ files: [file], title: r.name }).catch(function () {}); };
+        var x = ov.querySelector('[data-x]');
+        x.onclick = function () { URL.revokeObjectURL(url); close(); };
+      },
+      fail: function (e) { close(); apiError(e); }
+    };
   }
 
   function bindAddPhoto(scope, after) {
@@ -734,7 +870,8 @@
           (v.Bill_Photo_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(v.Bill_Photo_URL) + '">bill</a>' : '') + '</div>' +
           (!v.Voucher_Photo_URL || !v.Bill_Photo_URL ? '<div class="sub" style="margin-top:6px">' +
             (!v.Voucher_Photo_URL ? addPhotoBtn('voucher', v.Voucher_ID, 'voucher', v.Outlet_ID) : '') +
-            (!v.Bill_Photo_URL ? addPhotoBtn('voucher', v.Voucher_ID, 'bill', v.Outlet_ID) : '') + '</div>' : '') + '</div>' +
+            (!v.Bill_Photo_URL ? addPhotoBtn('voucher', v.Voucher_ID, 'bill', v.Outlet_ID) : '') + '</div>' : '') +
+          (isManager() ? '<div class="sub" style="margin-top:6px">' + editBtn('voucher', v.Voucher_ID) + '</div>' : '') + '</div>' +
           '<div class="amt">' + inr(v.Amount_INR) + '</div></div>';
       }).join('') : '<div class="empty">No vouchers</div>';
     } else if (histTab === 'due') {
@@ -745,7 +882,8 @@
           (b.Note ? '<div class="sub">' + esc(b.Note) + '</div>' : '') +
           (b.Bill_Photo_URL ? '<div class="sub"><a target="_blank" rel="noopener" href="' + esc(b.Bill_Photo_URL) + '">bill photo</a></div>'
             : '<div class="sub" style="margin-top:6px">' + addPhotoBtn('dueBill', b.Bill_ID, 'bill', b.Outlet_ID) + '</div>') +
-          (b.Status === 'DUE' && isManager() ? '<button class="btn sm light" style="margin-top:6px" data-paid="' + esc(b.Bill_ID) + '">Mark paid</button>' : '') +
+          (isManager() ? '<div class="sub" style="margin-top:6px">' + (b.Status === 'DUE' ? '<button class="btn sm light" data-paid="' + esc(b.Bill_ID) + '">Mark paid</button> ' : '') +
+            editBtn('dueBill', b.Bill_ID) + '</div>' : '') +
           '</div><div class="amt">' + inr(b.Amount_INR) + '</div></div>';
       }).join('') : '<div class="empty">No due bills</div>');
     } else if (histTab === 'daily') {
@@ -754,7 +892,8 @@
           ' · Deposit ' + inr(d.Deposit) + '</div>' +
           (d.Remarks ? '<div class="sub">' + esc(d.Remarks) + '</div>' : '') + '<div class="sub">' + esc(d.Submitted_By) +
           (d.Deposit_Slip_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(d.Deposit_Slip_URL) + '">deposit slip</a>' : '') + '</div>' +
-          (!d.Deposit_Slip_URL && Number(d.Deposit) > 0 ? '<div class="sub" style="margin-top:6px">' + addPhotoBtn('dailyCash', d.Entry_ID, 'slip', d.Outlet_ID) + '</div>' : '') + '</div></div>';
+          (!d.Deposit_Slip_URL && Number(d.Deposit) > 0 ? '<div class="sub" style="margin-top:6px">' + addPhotoBtn('dailyCash', d.Entry_ID, 'slip', d.Outlet_ID) + '</div>' : '') +
+          (isManager() ? '<div class="sub" style="margin-top:6px">' + editBtn('dailyCash', d.Entry_ID) + '</div>' : '') + '</div></div>';
       }).join('') : '<div class="empty">No daily cash entries</div>';
     } else {
       var month = today().slice(0, 7);
@@ -772,6 +911,7 @@
     el.innerHTML = seg + '<div class="card list">' + html + '</div>' + note;
     el.querySelectorAll('[data-t]').forEach(function (b) { b.onclick = function () { histTab = b.dataset.t; drawHistory(data, stale); }; });
     bindAddPhoto(el, function () { drawHistory(data, stale); });
+    bindEdit(el, viewHistory);
     el.querySelectorAll('[data-paid]').forEach(function (b) {
       b.onclick = function () {
         if (!confirm('Mark bill ' + b.dataset.paid + ' as paid today?')) return;
@@ -827,7 +967,8 @@
         '<div class="sub">' + esc(l.date) + ' · ' + esc(l.ref) + (l.desc ? ' · ' + esc(l.desc) : '') + '</div>' +
         '<div class="sub">' + (notImprest ? '<span class="pill">' + esc(l.mode) + ' · not from imprest</span> · ' : '') +
         'Balance ' + inr(l.balance) + (l.url ? ' · <a target="_blank" rel="noopener" href="' + esc(l.url) + '">' + (isIn ? 'proof' : 'voucher') + '</a>' : '') + '</div>' +
-        (!l.url ? '<div class="sub" style="margin-top:6px">' + addPhotoBtn(isIn ? 'reimburse' : 'voucher', l.ref, isIn ? 'proof' : 'voucher', L.outletId) + '</div>' : '') + '</div>' +
+        (!l.url || isManager() ? '<div class="sub" style="margin-top:6px">' + (!l.url ? addPhotoBtn(isIn ? 'reimburse' : 'voucher', l.ref, isIn ? 'proof' : 'voucher', L.outletId) : '') +
+          editBtn(isIn ? 'reimburse' : 'voucher', l.ref) + '</div>' : '') + '</div>' +
         '<div class="amt" style="color:' + (isIn ? 'var(--ok)' : notImprest ? 'var(--muted)' : 'inherit') + '">' + (isIn ? '+' : '−') + inr(l.amount) + '</div></div>';
     }).join('');
     var tools = isManager() ? '<div class="card"><h2>Imprest register (Google Sheet)</h2>' +
@@ -860,6 +1001,7 @@
       '<div class="card list"><h2>Register</h2>' + (lines || '<div class="empty">No entries this month</div>') + '</div>' + tools +
       '<p class="muted center">' + (stale ? 'Saved copy · refreshing…' : 'Updated ' + ago(L.fetchedAt)) + '</p>';
     bindAddPhoto(el, function () { drawImprest(L, stale); });
+    bindEdit(el, viewImprest);
     el.querySelectorAll('[data-build]').forEach(function (b) {
       b.onclick = function () {
         var win = window.open('', '_blank');   // open now, while the tap still counts, so the browser allows it
@@ -881,7 +1023,8 @@
 
   function viewAccounts() {
     if (!acc) acc = { outletId: activeOutlets().length > 1 ? 'ALL' : (outlet() ? outlet().id : 'ALL'), from: monthStart(), to: today(),
-      vendor: '', type: 'all', group: 'date' };
+      vendor: '', type: 'all', group: 'date', status: 'all', q: '' };
+    if (acc.status === undefined) { acc.status = 'all'; acc.q = ''; }
     var outs = activeOutlets();
     $app.innerHTML = header('Accounts', { sub: false }) +
       '<form class="card" id="accF">' +
@@ -890,10 +1033,15 @@
       '<div class="row"><div><label for="aFrom">From</label><input id="aFrom" type="date" value="' + esc(acc.from) + '" max="' + today() + '"></div>' +
       '<div><label for="aTo">To</label><input id="aTo" type="date" value="' + esc(acc.to) + '" max="' + today() + '"></div></div>' +
       '<div class="row"><div><label for="aType">Show</label><select id="aType">' +
-        [['all', 'Vouchers + bills'], ['vouchers', 'Vouchers only'], ['bills', 'Due bills only']].map(function (t) {
+        [['all', 'Bills + vouchers'], ['bills', 'Bills only'], ['vouchers', 'Vouchers only']].map(function (t) {
           return '<option value="' + t[0] + '"' + (acc.type === t[0] ? ' selected' : '') + '>' + t[1] + '</option>'; }).join('') + '</select></div>' +
-      '<div><label for="aVendor">Vendor</label><input id="aVendor" placeholder="Any" value="' + esc(acc.vendor) + '"></div></div>' +
+      '<div><label for="aStatus">Paid / unpaid</label><select id="aStatus">' +
+        [['all', 'Paid + unpaid'], ['paid', 'Paid'], ['unpaid', 'Unpaid (due)']].map(function (t) {
+          return '<option value="' + t[0] + '"' + (acc.status === t[0] ? ' selected' : '') + '>' + t[1] + '</option>'; }).join('') + '</select></div></div>' +
+      '<label for="aVendor">Vendor</label><input id="aVendor" list="aVendors" placeholder="Any vendor" value="' + esc(acc.vendor) + '">' +
+      '<datalist id="aVendors">' + listFor('VENDOR').map(function (x) { return '<option value="' + esc(x) + '">'; }).join('') + '</datalist>' +
       '<button class="btn accent" type="submit">Show</button></form>' +
+      '<div class="card search"><input id="aQ" type="search" placeholder="🔍 Search: number, booklet no., vendor, item, amount…" value="' + esc(acc.q) + '"></div>' +
       '<div class="seg" id="accG">' + [['date', 'Date wise'], ['vendor', 'Vendor wise'], ['voucher', 'Voucher wise']].map(function (t) {
         return '<button type="button" data-g="' + t[0] + '" class="' + (acc.group === t[0] ? 'on' : '') + '">' + t[1] + '</button>'; }).join('') + '</div>' +
       '<div id="accOut"><div class="empty">Loading…</div></div>';
@@ -903,7 +1051,14 @@
       acc.outletId = o ? o.value : (outlet() ? outlet().id : 'ALL');
       acc.from = document.getElementById('aFrom').value; acc.to = document.getElementById('aTo').value;
       acc.type = document.getElementById('aType').value; acc.vendor = document.getElementById('aVendor').value.trim();
+      acc.status = document.getElementById('aStatus').value;
       loadAccounts();
+    };
+    var qt;
+    document.getElementById('aQ').oninput = function () {
+      var v = this.value;
+      clearTimeout(qt);
+      qt = setTimeout(function () { acc.q = v.trim(); if (acc.data) drawAccounts(acc.data); }, 150);
     };
     document.querySelectorAll('#accG [data-g]').forEach(function (b) {
       b.onclick = function () {
@@ -918,7 +1073,7 @@
   function loadAccounts() {
     var el = document.getElementById('accOut');
     el.innerHTML = '<div class="empty">Loading…</div>';
-    OM.api.call('accounts', { outletId: acc.outletId, from: acc.from, to: acc.to, vendor: acc.vendor, type: acc.type }).then(function (d) {
+    OM.api.call('accounts', { outletId: acc.outletId, from: acc.from, to: acc.to, vendor: acc.vendor, type: acc.type, status: acc.status }).then(function (d) {
       acc.data = d;
       if (document.getElementById('accOut')) drawAccounts(d);
     }).catch(function (e) {
@@ -954,22 +1109,36 @@
       '<div class="sub">' + esc(r.date) + ' · ' + esc(r.id) + (r.booklet ? ' · Booklet ' + esc(r.booklet) : '') + (r.ref ? ' · Ref ' + esc(r.ref) : '') + ' · ' + esc(r.outlet) + '</div>' +
       '<div class="sub"><span class="pill' + (r.kind === 'Voucher' ? '' : r.status === 'Due' ? ' warn' : ' ok') + '">' + esc(r.kind === 'Voucher' ? r.status : r.kind + ' · ' + r.status) + '</span>' +
       (r.description ? ' · ' + esc(r.description) : '') + (links ? ' · ' + links : '') + '</div>' +
-      (add ? '<div class="sub" style="margin-top:6px">' + add + '</div>' : '') +
+      (add || isManager() ? '<div class="sub" style="margin-top:6px">' + add + editBtn(r.kind === 'Voucher' ? 'voucher' : 'dueBill', r.id) + '</div>' : '') +
       '</div><div class="amt">' + inr(r.amount) + '</div></div>';
   }
 
-  function drawAccounts(d) {
+  /** Same matching as the server's search, so the PDF holds exactly what is on screen. */
+  function accMatches(r, q) {
+    return [r.id, r.booklet, r.vendor, r.category, r.description, r.ref, r.outlet, r.status, r.date, String(r.amount)]
+      .join(' ').toLowerCase().indexOf(q) !== -1;
+  }
+
+  function drawAccounts(full) {
     var el = document.getElementById('accOut');
     if (!el) return;
+    var q = (acc.q || '').toLowerCase();
+    var rows = q ? full.rows.filter(function (r) { return accMatches(r, q); }) : full.rows;
+    var d = { from: full.from, to: full.to, rows: rows, total: 0, paidTotal: 0 };
+    rows.forEach(function (r) { d.total += r.amount; if (r.paid !== false && (r.kind === 'Voucher' || /^Paid/.test(r.status))) d.paidTotal += r.amount; });
+    d.unpaidTotal = d.total - d.paidTotal;
     var groups = groupRows(d.rows, acc.group);
     var vCount = d.rows.filter(function (r) { return r.kind === 'Voucher'; }).length;
     var missing = d.rows.filter(function (r) { return r.kind === 'Voucher' ? (!r.voucherUrl || !r.billUrl) : !r.billUrl; }).length;
     el.innerHTML = '<div class="card"><div class="stat"><span>' + esc(d.from) + ' → ' + esc(d.to) + '</span><b>' + inr(d.total) + '</b></div>' +
-      '<div class="stat"><span>Vouchers / due bills</span><span>' + vCount + ' / ' + (d.rows.length - vCount) + '</span></div>' +
+      '<div class="stat"><span>Vouchers / bills</span><span>' + vCount + ' / ' + (d.rows.length - vCount) + '</span></div>' +
+      '<div class="stat"><span>Paid</span><span style="color:var(--ok)">' + inr(d.paidTotal) + '</span></div>' +
+      '<div class="stat"><span>Unpaid (due)</span><span style="color:var(--warn)">' + inr(d.unpaidTotal) + '</span></div>' +
+      (q ? '<div class="stat"><span>Search</span><span class="pill">"' + esc(acc.q) + '" · ' + rows.length + ' found</span></div>' : '') +
       (missing ? '<div class="stat"><span>Missing a photo</span><span class="pill warn">' + missing + '</span></div>' : '') +
       '<div class="row" style="margin-top:10px"><div><button type="button" class="btn light" id="accCsv">⬇ Excel (CSV)</button></div>' +
       '<div><button type="button" class="btn light" id="accPrint">🖨 Print list</button></div></div>' +
-      '<button type="button" class="btn light" id="accPics" style="margin-top:8px">📄 PDF of voucher & bill photos</button><div id="accMsg" class="muted"></div></div>' +
+      '<button type="button" class="btn accent" id="accPics" style="margin-top:8px">📄 PDF with photos — exactly this list</button></div>' +
       (d.rows.length ? groups.map(function (gp) {
         return '<div class="card list">' + (gp.label ? '<div class="stat"><b>' + esc(gp.label) + '</b><b>' + inr(gp.total) + '</b></div>' : '') +
           gp.rows.map(accRow).join('') + '</div>';
@@ -977,24 +1146,21 @@
     document.getElementById('accCsv').onclick = function () { exportCsv(d, groups); };
     document.getElementById('accPrint').onclick = function () { printAccounts(d, groups); };
     document.getElementById('accPics').onclick = function () {
-      var b = this, msg = document.getElementById('accMsg');
-      var win = window.open('', '_blank');   // open now while the tap counts, so the browser allows it
-      busy(b, true, 'Making PDF… (can take a minute)');
-      OM.api.call('photosPdf', { outletId: acc.outletId, from: acc.from, to: acc.to, vendor: acc.vendor, type: acc.type, group: acc.group },
-        { timeoutMs: 330000 }).then(function (r) {
-        busy(b, false);
-        msg.innerHTML = 'Ready: <a target="_blank" rel="noopener" href="' + esc(r.url) + '">open PDF</a> · ' + r.photos + ' photos' +
-          (r.skipped ? ' · ' + r.skipped + ' left out (max 120 per PDF — pick fewer days)' : '') + ' · saved in Drive → Exports';
-        if (win) win.location = r.url;
-      }).catch(function (e) { if (win) win.close(); busy(b, false); apiError(e); });
+      if (!d.rows.length) { toast('Nothing in this list', true); return; }
+      var p = pdfProgress(accTitle(d));
+      OM.api.call('photosPdf', { outletId: acc.outletId, from: acc.from, to: acc.to, vendor: acc.vendor, type: acc.type,
+        status: acc.status, q: acc.q, group: acc.group }, { timeoutMs: 330000 }).then(p.done, p.fail);
     };
-    bindAddPhoto(el, function () { drawAccounts(d); });
+    bindAddPhoto(el, function () { drawAccounts(full); });
+    bindEdit(el, loadAccounts);
   }
 
   function accTitle(d) {
     var o = acc.outletId === 'ALL' ? 'All outlets' : ((activeOutlets().filter(function (x) { return x.id === acc.outletId; })[0] || {}).name || '');
     var g = { date: 'Date wise', vendor: 'Vendor wise', voucher: 'Voucher wise' }[acc.group];
-    return o + ' — ' + g + ' — ' + d.from + ' to ' + d.to;
+    var t = { all: 'Bills + vouchers', bills: 'Bills', vouchers: 'Vouchers' }[acc.type] || '';
+    var st = { all: '', paid: ' · paid', unpaid: ' · unpaid' }[acc.status] || '';
+    return o + ' — ' + t + st + (acc.vendor ? ' · ' + acc.vendor : '') + (acc.q ? ' · "' + acc.q + '"' : '') + ' — ' + g + ' — ' + d.from + ' to ' + d.to;
   }
 
   function exportCsv(d, groups) {
