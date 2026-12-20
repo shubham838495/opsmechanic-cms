@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.2.0';
+  var APP_VERSION = '1.3.0';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -210,8 +210,64 @@
     Date: 'Date', Vendor_Name: 'Vendor', Category: 'Category (optional)', Description: 'Bill description', Amount_INR: 'Amount (₹)',
     Bill_Ref_No: 'Bill ref no.', Payment_Mode: 'Paid by', Booklet_No: 'Booklet voucher no.', Bill_No: 'Bill no.', Note: 'Note',
     Status: 'Status', Cash_Added_For_Banking: 'Cash collected (₹)', Deposit: 'Deposited in bank (₹)', Remarks: 'Remarks',
-    Mode: 'Received as', Ref_No: 'Ref / UTR no.'
+    Mode: 'Received as', Ref_No: 'Ref / UTR no.', Paid_On: 'Paid on (date)', Pay_Mode: 'Paid by', Pay_Ref: 'Payment ref / voucher no.',
+    Platform: 'Platform', Platform_Sales: 'Sales by platform (₹)'
   };
+
+  /** "Card ₹1,500 · Swiggy ₹2,500" from the JSON kept in Platform_Sales. */
+  function platText(json) {
+    var o = {};
+    try { o = json ? JSON.parse(json) : {}; } catch (e) { o = {}; }
+    return Object.keys(o).map(function (k) { return esc(k) + ' ' + inr(o[k]); }).join(' · ');
+  }
+
+  /** One amount box per platform (admin list + any name already used on this entry). */
+  function platInputs(cur) {
+    cur = cur || {};
+    var names = listFor('PLATFORM');
+    Object.keys(cur).forEach(function (n) { if (names.indexOf(n) === -1) names.push(n); });
+    return names.map(function (n) {
+      return '<div class="row" style="align-items:center;margin-bottom:6px"><div>' + esc(n) + '</div><div><input data-plat="' + esc(n) +
+        '" type="number" inputmode="decimal" step="0.01" min="0" placeholder="0" value="' + esc(cur[n] || '') + '" style="margin:0"></div></div>';
+    }).join('');
+  }
+
+  /** Reads the platform boxes inside scope into {name: amount}; same JSON as the server keeps (sorted, no zeros). */
+  function readPlat(scope) {
+    var o = {};
+    scope.querySelectorAll('[data-plat]').forEach(function (i) { var v = i.value.trim(); if (v !== '' && Number(v) !== 0) o[i.dataset.plat] = v; });
+    var canon = {};
+    Object.keys(o).sort().forEach(function (k) { canon[k] = Math.round(Number(o[k]) * 100) / 100; });
+    return { values: o, json: Object.keys(canon).length ? JSON.stringify(canon) : '' };
+  }
+
+  function payModes() {
+    return listFor('PAYMENT_MODE').concat(['Bank transfer', 'Cheque']).filter(function (v, i, a) { return a.indexOf(v) === i; });
+  }
+
+  /** Manager / admin: mark a due bill paid, with how it was paid. "Imprest Cash" comes out of the imprest. */
+  function payDue(billId, label, after) {
+    var ov = document.createElement('div');
+    ov.className = 'sheet';
+    ov.innerHTML = '<div class="sheet-card edit-card"><h2>Mark bill paid</h2><p class="muted">' + esc(billId) + (label ? ' · ' + esc(label) : '') + '</p>' +
+      '<form id="pdF"><label for="pdOn">Paid on</label><input id="pdOn" type="date" max="' + today() + '" value="' + today() + '">' +
+      '<label for="pdMode">Paid by</label><select id="pdMode">' + payModes().map(function (m) { return '<option>' + esc(m) + '</option>'; }).join('') + '</select>' +
+      '<label for="pdRef">Voucher no. / UTR / cheque no.</label><input id="pdRef" placeholder="optional">' +
+      '<p class="muted"><b>Imprest Cash</b> takes the amount out of the imprest on the paid date. UPI / bank do not.</p>' +
+      '<div class="err" id="pdErr"></div><button class="btn accent" type="submit">Save — paid</button><button class="btn light" type="button" id="pdX">Close</button></form></div>';
+    document.body.appendChild(ov);
+    function close() { ov.remove(); }
+    ov.addEventListener('click', function (e) { if (e.target === ov) close(); });
+    ov.querySelector('#pdX').onclick = close;
+    ov.querySelector('#pdF').onsubmit = function (e) {
+      e.preventDefault();
+      var btn = e.target.querySelector('button[type=submit]');
+      busy(btn, true, 'Saving…');
+      OM.api.call('markDuePaid', { billId: billId, paidOn: ov.querySelector('#pdOn').value, payMode: ov.querySelector('#pdMode').value,
+        payRef: ov.querySelector('#pdRef').value.trim() }).then(function () { close(); toast('Marked paid ✓'); if (after) after(); })
+        .catch(function (x) { busy(btn, false); ov.querySelector('#pdErr').textContent = x.message; });
+    };
+  }
 
   function editBtn(kind, id) {
     if (!isManager()) return '';
@@ -235,10 +291,17 @@
       }).join('') + '</select>';
     }
     var input;
-    if (k === 'Date') input = '<input id="' + id + '" type="date" max="' + today() + '" value="' + esc(v) + '">';
+    if (k === 'Platform_Sales') {
+      var cur = {};
+      try { cur = v ? JSON.parse(v) : {}; } catch (e) { cur = {}; }
+      return '<label>' + esc(EDIT_LABEL[k]) + '</label><div id="ed_plat">' + (platInputs(cur) || '<p class="muted">No platforms in the list.</p>') + '</div>';
+    }
+    if (k === 'Date' || k === 'Paid_On') input = '<input id="' + id + '" type="date" max="' + today() + '" value="' + esc(v) + '">';
     else if (/Amount|Cash_Added|Deposit/.test(k)) input = '<input id="' + id + '" type="number" inputmode="decimal" step="0.01" min="0" value="' + esc(v) + '">';
     else if (k === 'Category') input = sel([''].concat(listFor('CATEGORY')));
     else if (k === 'Payment_Mode') input = sel(listFor('PAYMENT_MODE'));
+    else if (k === 'Pay_Mode') input = sel([''].concat(payModes()));
+    else if (k === 'Platform') input = sel(listFor('PLATFORM'));
     else if (k === 'Status') input = sel([['DUE', 'Due (unpaid)'], ['PAID', 'Paid']]);
     else if (k === 'Mode') input = sel(state.boot.reimburseModes || ['From cafe cash', 'Cash', 'Bank transfer', 'UPI', 'Cheque']);
     else if (k === 'Vendor_Name') input = '<input id="' + id + '" list="ed_vendors" value="' + esc(v) + '"><datalist id="ed_vendors">' +
@@ -258,16 +321,41 @@
       var keys = Object.keys(r.fields);
       var body = ov.querySelector('#edBody');
       body.className = '';
+      if (r.cancelled) {
+        body.innerHTML = '<div class="banner">Cancelled: ' + esc(r.cancelled) + '</div><button class="btn light" type="button">Close</button>';
+        body.querySelector('button').onclick = close;
+        return;
+      }
       body.innerHTML = '<form id="edF">' + keys.map(function (k) { return editInput(k, r.fields[k], r.outletId); }).join('') +
         '<label for="ed_reason">Why is it being corrected? <span class="req">*</span></label><input id="ed_reason" placeholder="e.g. wrong amount typed" required>' +
         '<div class="err" id="edErr"></div>' +
-        '<button class="btn accent" type="submit">Save correction</button><button class="btn light" type="button" id="edX">Cancel</button>' +
-        '<p class="muted center">Every correction is recorded with your name, the old and the new value.</p></form>';
+        '<button class="btn accent" type="submit">Save correction</button><button class="btn light" type="button" id="edX">Close</button>' +
+        '<button class="btn danger" type="button" id="edDel" style="margin-top:14px">🗑 Cancel this entry</button>' +
+        '<p class="muted center">Every correction or cancel is recorded with your name, the reason, the old and the new value. ' +
+        'A cancelled entry stays in the sheet but no longer counts anywhere.</p></form>';
       body.querySelector('#edX').onclick = close;
+      body.querySelector('#edDel').onclick = function () {
+        var reason = document.getElementById('ed_reason').value.trim();
+        var err = document.getElementById('edErr');
+        if (!reason) { err.textContent = 'Write why it is being cancelled in the box above (e.g. "entered twice").'; document.getElementById('ed_reason').focus(); return; }
+        if (!confirm('Cancel ' + id + '?\n\nIt is taken out of every total, imprest and banking balance. Reason: ' + reason)) return;
+        var b = this;
+        busy(b, true, 'Cancelling…');
+        OM.api.call('cancelRecord', { kind: kind, id: id, reason: reason }).then(function (res) {
+          close();
+          toast(res.already ? 'Was already cancelled' : 'Cancelled ✓');
+          if (after) after();
+        }).catch(function (x) { busy(b, false); err.textContent = x.message; });
+      };
       body.querySelector('#edF').onsubmit = function (e) {
         e.preventDefault();
         var changes = {};
         keys.forEach(function (k) {
+          if (k === 'Platform_Sales') {
+            var p = readPlat(body.querySelector('#ed_plat'));
+            if (p.json !== String(r.fields[k])) changes[k] = p.values;
+            return;
+          }
           var el = document.getElementById('ed_' + k);
           var v = el.value.trim();
           if (v !== String(r.fields[k])) changes[k] = v;
@@ -535,11 +623,11 @@
 
       $app.innerHTML = header('Hi, ' + state.boot.user.name, { outletPicker: true }) +
         '<div class="grid2">' +
-        '<a class="big" href="#/new/voucher"><span class="ic">🧾</span><b>Petty voucher</b><span>Expense paid from imprest</span></a>' +
-        '<a class="big" href="#/new/dueBill"><span class="ic">📌</span><b>Due bill</b><span>Bill to pay later</span></a>' +
-        '<a class="big" href="#/new/dailyCash"><span class="ic">💰</span><b>Daily cash</b><span>Banking & deposit</span></a>' +
+        '<a class="big" href="#/new/bill"><span class="ic">🧾</span><b>Bill / voucher</b><span>Paid now or due (unpaid)</span></a>' +
+        '<a class="big" href="#/new/dailyCash"><span class="ic">💰</span><b>Daily cash</b><span>Cash, platform sales, deposit</span></a>' +
         '<a class="big" href="#/new/reimburse"><span class="ic">🔁</span><b>Imprest received</b><span>Top-up / reimbursement</span></a>' +
-        '<a class="big" href="#/imprest"><span class="ic">📒</span><b>Imprest & banking</b><span>Balances & register</span></a>' +
+        '<a class="big" href="#/new/payout"><span class="ic">🏦</span><b>Platform payout</b><span>Card / Swiggy / Zomato paid to bank</span></a>' +
+        '<a class="big" href="#/imprest"><span class="ic">📒</span><b>Imprest & banking</b><span>Balances & banking sheet</span></a>' +
         '<a class="big" href="#/history"><span class="ic">📊</span><b>History</b><span>Entries & due list</span></a>' +
         '<a class="big" href="#/accounts"><span class="ic">🧾</span><b>Accounts</b><span>Vouchers & bills · export</span></a>' +
         '</div>' + installCard() +
@@ -561,6 +649,8 @@
   // ───────────── entry forms ─────────────
 
   var FORMS = {
+    bill: { title: 'Bill / voucher', photos: [['voucher', 'Voucher / payment proof (photo or PDF)', true], ['bill', 'Bill (photo or PDF, if any)', false]] },
+    payout: { title: 'Platform payout', photos: [['proof', 'Settlement / bank credit proof (optional)', false]] },
     voucher: { title: 'Petty voucher', photos: [['voucher', 'Voucher (photo or PDF)', true], ['bill', 'Bill (photo or PDF, if any)', false]] },
     dueBill: { title: 'Due bill', photos: [['bill', 'Bill (photo or PDF)', false]] },
     dailyCash: { title: 'Daily cash', photos: [['slip', 'Bank deposit slip (photo or PDF)', false]] },
@@ -617,9 +707,27 @@
     var o = outlet();
     if (!o) { location.hash = '#/home'; return; }
     var cfg = FORMS[type];
+    var isBill = type === 'bill';                       // one form: paid now → voucher, unpaid → due bill
+    var paidNow = isBill ? state.billPaid !== false : type === 'voucher';
+    var hidP = paidNow ? '' : ' hidden', hidD = paidNow ? ' hidden' : '';
     var startDate = state.stickyDate && state.stickyDate.type === type && state.stickyDate.outletId === o.id ? state.stickyDate.date : today();
     var body = '<label for="date">Date <span class="req">*</span></label><input id="date" type="date" required max="' + today() + '" value="' + esc(startDate) + '">';
-    if (type === 'voucher') {
+    if (isBill) {
+      body = '<div class="seg" id="paySeg"><button type="button" data-pay="1" class="' + (paidNow ? 'on' : '') + '">✅ Paid now</button>' +
+        '<button type="button" data-pay="0" class="' + (paidNow ? '' : 'on') + '">📌 Unpaid (due)</button></div>' + body +
+        '<div class="paidOnly"' + hidP + '><label for="bookletNo">Voucher no. (from your booklet, optional)</label>' +
+        '<input id="bookletNo" inputmode="numeric" autocomplete="off" placeholder="e.g. 0457">' +
+        '<p class="muted" id="bookletHint" style="margin:-4px 0 8px"></p></div>' +
+        vendorField() +
+        '<div class="paidOnly"' + hidP + '><label for="category">Category (optional)</label><select id="category"><option value="">— None —</option>' +
+        listFor('CATEGORY').map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') + '</select></div>' +
+        '<label for="amount">Amount (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
+        '<label for="description">Bill description / note</label><input id="description" placeholder="e.g. 20 L milk">' +
+        '<div class="row"><div><label for="billRef">Bill no.</label><input id="billRef"></div>' +
+        '<div class="paidOnly"' + hidP + '><label for="paymentMode">Paid by</label><select id="paymentMode">' +
+        listFor('PAYMENT_MODE').map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') + '</select></div></div>' +
+        '<p class="muted dueOnly"' + hidD + '>Saved as a <b>due bill</b>. When it is paid, open it in History or Accounts → <b>Mark paid</b> and add how it was paid.</p>';
+    } else if (type === 'voucher') {
       body += '<label for="bookletNo">Voucher no. (from your booklet, optional)</label>' +
         '<input id="bookletNo" inputmode="numeric" autocomplete="off" placeholder="e.g. 0457">' +
         '<p class="muted" id="bookletHint" style="margin:-4px 0 8px"></p>' +
@@ -646,24 +754,46 @@
         modes.map(function (m) { return '<option>' + esc(m) + '</option>'; }).join('') + '</select></div>' +
         '<div><label for="refNo">Ref / UTR no.</label><input id="refNo"></div></div>' +
         '<label for="note">Note</label><textarea id="note" placeholder="e.g. Reimbursement for 1–15 Dec"></textarea>';
+    } else if (type === 'payout') {
+      var plats = listFor('PLATFORM');
+      body += '<p class="muted">Money a platform paid into the bank — card machine settlement, UPI, Swiggy or Zomato payout. ' +
+        'It lowers that platform\'s <b>pending</b> on the banking sheet.</p>' +
+        '<label for="platform">Platform <span class="req">*</span></label><select id="platform" required><option value="">Select platform…</option>' +
+        plats.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') + '</select>' +
+        '<label for="amount">Amount paid to bank (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
+        '<label for="refNo">Ref / UTR no.</label><input id="refNo">' +
+        '<label for="note">Note</label><textarea id="note" placeholder="e.g. Swiggy payout for 9–15 Dec"></textarea>';
     } else {
+      var pl = platInputs({});
       body += '<label for="cashAdded">Cash collected today (₹)</label><input id="cashAdded" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
+        (pl ? '<label>Other sales today, not cash (₹)</label><div id="platBox" style="margin-bottom:8px">' + pl + '</div>' : '') +
         '<label for="deposit">Deposited in bank today (₹)</label><input id="deposit" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
         '<p class="muted">Cash not deposited stays as <b>banking due</b>. If cafe cash is used to refill the imprest, record it in ' +
         '<b>Imprest received → From cafe cash</b>.</p>' +
         '<label for="remarks">Remarks</label><textarea id="remarks"></textarea>';
     }
-    cfg.photos.forEach(function (p) { body += photoField(p[0], p[1], p[2]); });
+    cfg.photos.forEach(function (p) {
+      var f = photoField(p[0], p[1], p[2]);
+      body += isBill && p[0] === 'voucher' ? '<div class="paidOnly"' + hidP + '>' + f + '</div>' : f;
+    });
 
     $app.innerHTML = header(cfg.title, { back: '#/home' }) +
       '<form class="card" id="entry" novalidate>' + body +
       '<div id="formErr" class="err"></div>' +
       '<button class="btn accent" type="submit" data-next="0">Save</button>' +
-      (type === 'voucher' || type === 'dueBill' ? '<button class="btn light" type="submit" data-next="1" style="margin-top:8px">Save & add next ➜</button>' : '') +
+      (type === 'voucher' || type === 'dueBill' || isBill ? '<button class="btn light" type="submit" data-next="1" style="margin-top:8px">Save & add next ➜</button>' : '') +
       '<p class="muted center">Saves on this phone instantly. Uploads by itself when internet is available.</p></form>';
 
     var photos = {};
     bindPhotos(photos);
+    $app.querySelectorAll('#paySeg [data-pay]').forEach(function (b) {
+      b.onclick = function () {
+        paidNow = state.billPaid = b.dataset.pay === '1';
+        $app.querySelectorAll('#paySeg [data-pay]').forEach(function (x) { x.classList.toggle('on', x === b); });
+        $app.querySelectorAll('.paidOnly').forEach(function (e) { e.hidden = !paidNow; });
+        $app.querySelectorAll('.dueOnly').forEach(function (e) { e.hidden = paidNow; });
+      };
+    });
     var fast = { lastBooklet: '', vendors: {} };
     var vSel = document.getElementById('vendor');
     if (vSel) vSel.onchange = function () {
@@ -671,7 +801,7 @@
       n.hidden = vSel.value !== '__new';
       if (!n.hidden) { n.focus(); return; }
       // Fast filling: same category / paid by / description as last time with this vendor.
-      var h = type === 'voucher' && fast.vendors[vSel.value];
+      var h = (type === 'voucher' || isBill) && fast.vendors[vSel.value];
       if (!h) return;
       var setIf = function (id, v) { var el = document.getElementById(id); if (el && v && !el.dataset.touched) el.value = v; };
       setIf('category', h.category);
@@ -688,7 +818,7 @@
     $app.querySelectorAll('#entry button[type=submit]').forEach(function (b) {
       b.addEventListener('click', function () { nextFlag = b.dataset.next === '1'; });
     });
-    if (type === 'voucher') {
+    if (type === 'voucher' || isBill) {
       loadFastHints(o.id).then(function (f) {
         fast = f;
         var bn = document.getElementById('bookletNo');
@@ -705,29 +835,37 @@
       errBox.textContent = '';
       function val(id) { var el = document.getElementById(id); return el ? el.value.trim() : ''; }
       var payload = { clientId: OM.uuid(), outletId: o.id, date: val('date'), createdAt: nowIso() };
+      var kind = isBill ? (paidNow ? 'voucher' : 'dueBill') : type;   // what is actually saved
       var errors = [];
       if (!payload.date) errors.push('Pick a date.');
       if (payload.date > today()) errors.push('Date cannot be in the future.');
 
       var newVendor = '';
-      if (type === 'voucher' || type === 'dueBill') {
-        if (type === 'voucher') payload.category = val('category');
+      if (kind === 'voucher' || kind === 'dueBill') {
+        if (kind === 'voucher') payload.category = val('category');
         payload.vendor = vSel.value === '__new' ? val('vendorNew') : vSel.value;
         if (vSel.value === '__new') newVendor = payload.vendor;
         if (!payload.vendor) errors.push('Pick or type a vendor.');
         payload.amount = val('amount');
         if (!(Number(payload.amount) > 0)) errors.push('Enter an amount more than 0.');
       }
-      if (type === 'voucher') {
+      if (kind === 'voucher') {
         payload.bookletNo = val('bookletNo');
         payload.description = val('description');
         payload.billRef = val('billRef');
         payload.paymentMode = val('paymentMode');
-        if (!photos.voucher) errors.push('Add the voucher photo or PDF.');
-      } else if (type === 'dueBill') {
-        payload.billNo = val('billNo');
+        if (!photos.voucher) errors.push('Add the voucher / payment proof photo or PDF.');
+      } else if (kind === 'dueBill') {
+        payload.billNo = isBill ? val('billRef') : val('billNo');
+        payload.note = isBill ? val('description') : val('note');
+      } else if (kind === 'payout') {
+        payload.platform = val('platform');
+        payload.amount = val('amount');
+        payload.refNo = val('refNo');
         payload.note = val('note');
-      } else if (type === 'reimburse') {
+        if (!payload.platform) errors.push('Pick the platform that paid.');
+        if (!(Number(payload.amount) > 0)) errors.push('Enter an amount more than 0.');
+      } else if (kind === 'reimburse') {
         payload.amount = val('amount');
         payload.mode = val('mode');
         payload.refNo = val('refNo');
@@ -737,7 +875,11 @@
         payload.cashAdded = val('cashAdded') || '0';
         payload.deposit = val('deposit') || '0';
         payload.remarks = val('remarks');
-        ['cashAdded', 'deposit'].forEach(function (k) { if (Number(payload[k]) < 0) errors.push('Amounts cannot be negative.'); });
+        var pb = document.getElementById('platBox');
+        if (pb) payload.platforms = readPlat(pb).values;
+        var neg = ['cashAdded', 'deposit'].some(function (k) { return Number(payload[k]) < 0; }) ||
+          Object.keys(payload.platforms || {}).some(function (k) { return Number(payload.platforms[k]) < 0; });
+        if (neg) errors.push('Amounts cannot be negative.');
       }
       if (errors.length) { errBox.innerHTML = errors.map(esc).join('<br>'); return; }
 
@@ -745,7 +887,8 @@
       var goNext = nextFlag;
       busy(btn, true, 'Saving…');
       var stored = {};
-      Object.keys(photos).forEach(function (k) { stored[k] = { blob: photos[k].blob, mime: photos[k].mime }; });
+      var slots = FORMS[kind].photos.map(function (p) { return p[0]; });   // a due bill has no voucher photo
+      Object.keys(photos).forEach(function (k) { if (slots.indexOf(k) !== -1) stored[k] = { blob: photos[k].blob, mime: photos[k].mime }; });
       // A booklet number waiting on this phone must not be typed twice either.
       var dupCheck = payload.bookletNo ? OM.db.all('outbox').then(function (items) {
         var clash = items.filter(function (i) {
@@ -754,10 +897,10 @@
         })[0];
         if (clash) throw new Error('Booklet voucher no. ' + payload.bookletNo + ' is already saved on this phone (waiting to upload).');
       }) : Promise.resolve();
-      dupCheck.then(function () { return OM.sync.enqueue(type, payload, stored); }).then(function () {
-        return type === 'voucher' ? saveFastHints(o.id, payload) : null;
+      dupCheck.then(function () { return OM.sync.enqueue(kind, payload, stored); }).then(function () {
+        return kind === 'voucher' ? saveFastHints(o.id, payload) : null;
       }).then(function () {
-        toast('Saved on phone ✓ Uploading…');
+        toast((isBill ? (kind === 'voucher' ? 'Paid voucher' : 'Due bill') + ' saved' : 'Saved') + ' on phone ✓ Uploading…');
         if (newVendor) {
           // Show it in this outlet's drop-down straight away (even offline); the server adds it for good on upload.
           var vl = state.boot.lists.VENDOR = state.boot.lists.VENDOR || [];
@@ -773,7 +916,8 @@
           window.scrollTo(0, 0);
           return refreshCounts().then(function () { kickSync(false); });
         }
-        location.hash = type === 'reimburse' ? '#/imprest' : '#/home';
+        if (type === 'payout') state.impTab = 'banking';
+        location.hash = type === 'reimburse' || type === 'payout' ? '#/imprest' : '#/home';
         return refreshCounts().then(function () { render(); kickSync(false); });
       }).catch(function (e) {
         busy(btn, false);
@@ -784,7 +928,7 @@
 
   // ───────────── uploads (outbox) ─────────────
 
-  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash', reimburse: 'Imprest received', attach: 'Photo added' };
+  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash', reimburse: 'Imprest received', payout: 'Platform payout', attach: 'Photo added' };
 
   function viewUploads() {
     OM.db.all('outbox').then(function (items) {
@@ -878,23 +1022,27 @@
       var dueTotal = data.dueBills.filter(function (b) { return b.Status === 'DUE'; }).reduce(function (s, b) { return s + Number(b.Amount_INR || 0); }, 0);
       html = '<div class="stat"><span>Total due</span><b>' + inr(dueTotal) + '</b></div>' + (data.dueBills.length ? data.dueBills.map(function (b) {
         return '<div class="item"><div class="main"><b>' + esc(b.Vendor_Name) + '</b><div class="sub">' + esc(b.Date) + ' · ' + esc(b.Bill_ID) +
-          (b.Bill_No ? ' · Bill ' + esc(b.Bill_No) : '') + ' · ' + (b.Status === 'PAID' ? '<span class="pill ok">Paid ' + esc(b.Paid_On) + '</span>' : '<span class="pill warn">Due</span>') + '</div>' +
+          (b.Bill_No ? ' · Bill ' + esc(b.Bill_No) : '') + ' · ' + (b.Status === 'PAID' ? '<span class="pill ok">Paid ' + esc(b.Paid_On) + '</span>' +
+            (b.Pay_Mode ? ' · ' + esc(b.Pay_Mode) : '') + (b.Pay_Ref ? ' · ' + esc(b.Pay_Ref) : '') : '<span class="pill warn">Due</span>') + '</div>' +
           (b.Note ? '<div class="sub">' + esc(b.Note) + '</div>' : '') +
           (b.Bill_Photo_URL ? '<div class="sub"><a target="_blank" rel="noopener" href="' + esc(b.Bill_Photo_URL) + '">bill photo</a></div>'
             : '<div class="sub" style="margin-top:6px">' + addPhotoBtn('dueBill', b.Bill_ID, 'bill', b.Outlet_ID) + '</div>') +
-          (isManager() ? '<div class="sub" style="margin-top:6px">' + (b.Status === 'DUE' ? '<button class="btn sm light" data-paid="' + esc(b.Bill_ID) + '">Mark paid</button> ' : '') +
+          (isManager() ? '<div class="sub" style="margin-top:6px">' + (b.Status === 'DUE' ? '<button class="btn sm light" data-paid="' + esc(b.Bill_ID) + '" data-plabel="' + esc(b.Vendor_Name + ' · ' + inr(b.Amount_INR)) + '">Mark paid</button> ' : '') +
             editBtn('dueBill', b.Bill_ID) + '</div>' : '') +
           '</div><div class="amt">' + inr(b.Amount_INR) + '</div></div>';
       }).join('') : '<div class="empty">No due bills</div>');
     } else if (histTab === 'daily') {
       html = data.dailyCash.length ? data.dailyCash.map(function (d) {
-        return '<div class="item"><div class="main"><b>' + esc(d.Date) + '</b><div class="sub">Collected ' + inr(d.Cash_Added_For_Banking) +
-          ' · Deposit ' + inr(d.Deposit) + '</div>' +
+        var pt = platText(d.Platform_Sales);
+        return '<div class="item"><div class="main"><b>' + esc(d.Date) + '</b><div class="sub">Cash ' + inr(d.Cash_Added_For_Banking) +
+          ' · Deposit ' + inr(d.Deposit) + '</div>' + (pt ? '<div class="sub">' + pt + '</div>' : '') +
           (d.Remarks ? '<div class="sub">' + esc(d.Remarks) + '</div>' : '') + '<div class="sub">' + esc(d.Submitted_By) +
           (d.Deposit_Slip_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(d.Deposit_Slip_URL) + '">deposit slip</a>' : '') + '</div>' +
           (!d.Deposit_Slip_URL && Number(d.Deposit) > 0 ? '<div class="sub" style="margin-top:6px">' + addPhotoBtn('dailyCash', d.Entry_ID, 'slip', d.Outlet_ID) + '</div>' : '') +
           (isManager() ? '<div class="sub" style="margin-top:6px">' + editBtn('dailyCash', d.Entry_ID) + '</div>' : '') + '</div></div>';
       }).join('') : '<div class="empty">No daily cash entries</div>';
+      var pays = data.payouts || [];
+      if (pays.length) html += '<h2 style="margin-top:14px">Platform payouts</h2>' + pays.map(payoutItem).join('');
     } else {
       var month = today().slice(0, 7);
       var byCat = {};
@@ -912,14 +1060,24 @@
     el.querySelectorAll('[data-t]').forEach(function (b) { b.onclick = function () { histTab = b.dataset.t; drawHistory(data, stale); }; });
     bindAddPhoto(el, function () { drawHistory(data, stale); });
     bindEdit(el, viewHistory);
-    el.querySelectorAll('[data-paid]').forEach(function (b) {
-      b.onclick = function () {
-        if (!confirm('Mark bill ' + b.dataset.paid + ' as paid today?')) return;
-        busy(b, true, 'Saving…');
-        OM.api.call('markDuePaid', { billId: b.dataset.paid, paidOn: today() }).then(function () { toast('Marked paid ✓'); viewHistory(); })
-          .catch(function (e) { busy(b, false); apiError(e); });
-      };
+    bindPaid(el, viewHistory);
+  }
+
+  function bindPaid(scope, after) {
+    scope.querySelectorAll('[data-paid]').forEach(function (b) {
+      b.onclick = function () { payDue(b.dataset.paid, b.dataset.plabel, after); };
     });
+  }
+
+  function payoutItem(p) {
+    var id = p.Payout_ID || p.ref, url = p.Proof_URL !== undefined ? p.Proof_URL : p.url;
+    var ref = p.Ref_No !== undefined ? p.Ref_No : p.refNo, note = p.Note !== undefined ? p.Note : p.note;
+    var oid = p.Outlet_ID || (outlet() ? outlet().id : '');
+    return '<div class="item"><div class="main"><b>' + esc(p.Platform || p.platform) + ' paid to bank</b>' +
+      '<div class="sub">' + esc(p.Date || p.date) + ' · ' + esc(id) + (ref ? ' · Ref ' + esc(ref) : '') + (note ? ' · ' + esc(note) : '') + '</div>' +
+      (url ? '<div class="sub"><a target="_blank" rel="noopener" href="' + esc(url) + '">proof</a></div>' : '') +
+      (!url || isManager() ? '<div class="sub" style="margin-top:6px">' + (!url ? addPhotoBtn('payout', id, 'proof', oid) : '') + editBtn('payout', id) + '</div>' : '') +
+      '</div><div class="amt" style="color:var(--ok)">' + inr(p.Amount_INR !== undefined ? p.Amount_INR : p.amount) + '</div></div>';
   }
 
   // ───────────── imprest ─────────────
@@ -929,11 +1087,18 @@
     if (!o) { location.hash = '#/home'; return; }
     var month = state.impMonth || today().slice(0, 7);
     var key = 'imprest_' + o.id + '_' + month;
-    $app.innerHTML = header('Imprest', { outletPicker: true }) +
+    var bankTab = state.impTab === 'banking';
+    $app.innerHTML = header('Imprest & banking', { outletPicker: true }) +
+      '<div class="seg" id="impSeg"><button type="button" data-it="imprest" class="' + (bankTab ? '' : 'on') + '">📒 Imprest</button>' +
+      '<button type="button" data-it="banking" class="' + (bankTab ? 'on' : '') + '">🏦 Banking sheet</button></div>' +
       '<div class="card"><label for="impMonth">Month</label><input id="impMonth" type="month" value="' + esc(month) + '" max="' + today().slice(0, 7) + '">' +
-      '<a class="btn accent" href="#/new/reimburse" id="impAdd">🔁 Record imprest received</a></div>' +
+      (bankTab ? '<div class="row"><div><a class="btn accent" href="#/new/dailyCash">💰 Daily cash</a></div><div><a class="btn accent" href="#/new/payout">🏦 Platform payout</a></div></div>'
+        : '<a class="btn accent" href="#/new/reimburse" id="impAdd">🔁 Record imprest received</a>') + '</div>' +
       '<div id="imp"><div class="empty">Loading…</div></div>';
     bindOutletPicker();
+    $app.querySelectorAll('#impSeg [data-it]').forEach(function (b) {
+      b.onclick = function () { state.impTab = b.dataset.it; viewImprest(); };
+    });
     document.getElementById('impMonth').onchange = function (ev) {
       if (/^\d{4}-\d{2}$/.test(ev.target.value)) { state.impMonth = ev.target.value; viewImprest(); }
     };
@@ -963,19 +1128,29 @@
     var lines = L.lines.slice().reverse().map(function (l) {
       var isIn = l.kind === 'IN';
       var notImprest = !isIn && !l.spent;
+      var src = l.src || (isIn ? 'reimburse' : 'voucher');
+      var slot = src === 'reimburse' ? 'proof' : src === 'dueBill' ? 'bill' : 'voucher';
       return '<div class="item"><div class="main"><b>' + esc(l.party) + (l.category ? ' · ' + esc(l.category) : '') + '</b>' +
         '<div class="sub">' + esc(l.date) + ' · ' + esc(l.ref) + (l.desc ? ' · ' + esc(l.desc) : '') + '</div>' +
         '<div class="sub">' + (notImprest ? '<span class="pill">' + esc(l.mode) + ' · not from imprest</span> · ' : '') +
         'Balance ' + inr(l.balance) + (l.url ? ' · <a target="_blank" rel="noopener" href="' + esc(l.url) + '">' + (isIn ? 'proof' : 'voucher') + '</a>' : '') + '</div>' +
-        (!l.url || isManager() ? '<div class="sub" style="margin-top:6px">' + (!l.url ? addPhotoBtn(isIn ? 'reimburse' : 'voucher', l.ref, isIn ? 'proof' : 'voucher', L.outletId) : '') +
-          editBtn(isIn ? 'reimburse' : 'voucher', l.ref) + '</div>' : '') + '</div>' +
+        (src === 'dueBill' ? '<div class="sub"><span class="pill">Due bill paid in imprest cash</span></div>' : '') +
+        (!l.url || isManager() ? '<div class="sub" style="margin-top:6px">' + (!l.url ? addPhotoBtn(src, l.ref, slot, L.outletId) : '') +
+          editBtn(src, l.ref) + '</div>' : '') + '</div>' +
         '<div class="amt" style="color:' + (isIn ? 'var(--ok)' : notImprest ? 'var(--muted)' : 'inherit') + '">' + (isIn ? '+' : '−') + inr(l.amount) + '</div></div>';
     }).join('');
-    var tools = isManager() ? '<div class="card"><h2>Imprest register (Google Sheet)</h2>' +
-      '<p class="muted">Date-wise register with expense heads, like the paper register. Updated automatically every morning.</p>' +
+    var tools = isManager() ? '<div class="card"><h2>Imprest & banking register (Google Sheet)</h2>' +
+      '<p class="muted">Date-wise imprest register with expense heads, and the banking sheet with platform sales and payouts. Updated automatically every morning.</p>' +
       '<button class="btn light" data-build="' + esc(L.outletId) + '">📄 Open sheet — ' + esc(L.outletName) + '</button>' +
       (isAdmin() || activeOutlets().length > 1 ? '<button class="btn light" data-build="ALL">📚 Build for all outlets</button>' : '') +
       '<div id="buildMsg" class="muted"></div></div>' : '';
+    if (state.impTab === 'banking') {
+      el.innerHTML = bankingHtml(L) + tools + '<p class="muted center">' + (stale ? 'Saved copy · refreshing…' : 'Updated ' + ago(L.fetchedAt)) + '</p>';
+      bindAddPhoto(el, function () { drawImprest(L, stale); });
+      bindEdit(el, viewImprest);
+      bindBuild(el, L);
+      return;
+    }
     el.innerHTML = setupHint +
       '<div class="card"><h2>' + esc(L.monthLabel) + '</h2>' +
       '<div class="stat"><span>Imprest amount (fixed)</span><span>' + inr(L.imprestAmount) + '</span></div>' +
@@ -988,13 +1163,9 @@
         : '<div class="stat"><span>Extra received (more than imprest)</span><b style="color:var(--bad)">' + inr(-L.toReimburse) + '</b></div>') +
       (L.otherPaid ? '<div class="stat"><span class="muted">Paid by UPI etc. (not from imprest)</span><span class="muted">' + inr(L.otherPaid) + '</span></div>' : '') +
       '</div>' +
-      (L.banking ? '<div class="card"><h2>Banking (cafe cash)</h2>' +
-        '<div class="stat"><span>Opening banking due</span><span>' + inr(L.banking.opening) + '</span></div>' +
-        '<div class="stat"><span>Cash collected</span><span style="color:var(--ok)">+' + inr(L.banking.collected) + '</span></div>' +
-        '<div class="stat"><span>Deposited in bank</span><span>−' + inr(L.banking.deposited) + '</span></div>' +
-        '<div class="stat"><span>Used to refill imprest</span><span>−' + inr(L.banking.toImprest) + '</span></div>' +
-        '<div class="stat"><span>Banking due balance</span><b style="color:' + (L.banking.closing > 0 ? 'var(--warn)' : 'var(--ok)') + '">' + inr(L.banking.closing) + '</b></div>' +
-        '</div>' : '') +
+      (L.banking ? '<div class="card"><div class="stat"><span>Cash banking due</span><b style="color:' + (L.banking.closing > 0 ? 'var(--warn)' : 'var(--ok)') + '">' +
+        inr(L.banking.closing) + '</b></div>' + (L.banking.platformPending ? '<div class="stat"><span>Platforms still to pay</span><b>' + inr(L.banking.platformPending) + '</b></div>' : '') +
+        '<button type="button" class="btn light" id="toBank">🏦 Open banking sheet</button></div>' : '') +
       '<div class="card"><h2>Expense heads</h2>' + (cats.length ? cats.map(function (c) {
         return '<div class="stat"><span>' + esc(c) + '</span><span>' + inr(L.byCategory[c]) + '</span></div>';
       }).join('') : '<div class="empty">No expenses this month</div>') + '</div>' +
@@ -1002,6 +1173,48 @@
       '<p class="muted center">' + (stale ? 'Saved copy · refreshing…' : 'Updated ' + ago(L.fetchedAt)) + '</p>';
     bindAddPhoto(el, function () { drawImprest(L, stale); });
     bindEdit(el, viewImprest);
+    var tb = document.getElementById('toBank');
+    if (tb) tb.onclick = function () { state.impTab = 'banking'; viewImprest(); };
+    bindBuild(el, L);
+  }
+
+  /** Banking sheet of one month: cash to bank, platform sales vs payouts, date-wise table. */
+  function bankingHtml(L) {
+    var B = L.banking || { days: [], platforms: [], platformNames: [], payouts: [] };
+    var PN = B.platformNames || [];
+    var plat = (B.platforms || []).map(function (p) {
+      return '<div class="item"><div class="main"><b>' + esc(p.name) + '</b><div class="sub">' +
+        (p.opening ? 'From before ' + inr(p.opening) + ' · ' : '') + 'Sales ' + inr(p.sales) + ' · Paid to bank ' + inr(p.received) + '</div></div>' +
+        '<div class="amt" style="color:' + (p.pending > 0 ? 'var(--warn)' : 'var(--ok)') + '">' + inr(p.pending) + '</div></div>';
+    }).join('');
+    var th = function (t) { return '<th>' + esc(t) + '</th>'; };
+    var td = function (n) { return '<td class="n">' + (n ? inr(n) : '') + '</td>'; };
+    var table = B.days.length ? '<div class="tbl"><table><thead><tr>' + th('Date') + th('Cash') + th('Deposited') + th('To imprest') + th('Cash due') +
+      PN.map(function (n) { return th(n); }).join('') + th('Total sales') + PN.map(function (n) { return th(n + ' paid'); }).join('') + '</tr></thead><tbody>' +
+      B.days.map(function (x) {
+        return '<tr><td>' + esc(x.date.slice(8)) + '</td>' + td(x.collected) + td(x.deposit) + td(x.toImprest) + '<td class="n"><b>' + inr(x.due) + '</b></td>' +
+          PN.map(function (n) { return td(x.sales[n]); }).join('') + '<td class="n"><b>' + inr(x.totalSales) + '</b></td>' +
+          PN.map(function (n) { return td(x.payouts[n]); }).join('') + '</tr>';
+      }).join('') + '</tbody><tfoot><tr><td>Total</td>' + td(B.collected) + td(B.deposited) + td(B.toImprest) + '<td class="n">' + inr(B.closing) + '</td>' +
+      B.platforms.map(function (p) { return td(p.sales); }).join('') + td(B.totalSales) + B.platforms.map(function (p) { return td(p.received); }).join('') +
+      '</tr></tfoot></table></div>' : '<div class="empty">No daily cash this month</div>';
+    return '<div class="card"><h2>' + esc(L.monthLabel) + ' — cash to bank</h2>' +
+      '<div class="stat"><span>Opening banking due</span><span>' + inr(B.opening) + '</span></div>' +
+      '<div class="stat"><span>Cash collected</span><span style="color:var(--ok)">+' + inr(B.collected) + '</span></div>' +
+      '<div class="stat"><span>Deposited in bank</span><span>−' + inr(B.deposited) + '</span></div>' +
+      '<div class="stat"><span>Used to refill imprest</span><span>−' + inr(B.toImprest) + '</span></div>' +
+      '<div class="stat"><span>Cash banking due</span><b style="color:' + (B.closing > 0 ? 'var(--warn)' : 'var(--ok)') + '">' + inr(B.closing) + '</b></div></div>' +
+      '<div class="card list"><h2>Platforms</h2>' +
+      '<div class="stat"><span>Total sales (cash + platforms)</span><b>' + inr(B.totalSales) + '</b></div>' +
+      '<div class="stat"><span>Platform sales</span><span>' + inr(B.platformSales) + '</span></div>' +
+      '<div class="stat"><span>Paid into bank by platforms</span><span style="color:var(--ok)">' + inr(B.platformReceived) + '</span></div>' +
+      '<div class="stat"><span>Still to come from platforms</span><b style="color:' + (B.platformPending > 0 ? 'var(--warn)' : 'var(--ok)') + '">' + inr(B.platformPending) + '</b></div>' +
+      (plat || '<div class="empty">No platform sales yet. Enter them on Daily cash.</div>') + '</div>' +
+      '<div class="card"><h2>Date wise</h2>' + table + '</div>' +
+      '<div class="card list"><h2>Platform payouts</h2>' + ((B.payouts || []).length ? B.payouts.slice().reverse().map(payoutItem).join('') : '<div class="empty">None this month</div>') + '</div>';
+  }
+
+  function bindBuild(el, L) {
     el.querySelectorAll('[data-build]').forEach(function (b) {
       b.onclick = function () {
         var win = window.open('', '_blank');   // open now, while the tap still counts, so the browser allows it
@@ -1036,7 +1249,7 @@
         [['all', 'Bills + vouchers'], ['bills', 'Bills only'], ['vouchers', 'Vouchers only']].map(function (t) {
           return '<option value="' + t[0] + '"' + (acc.type === t[0] ? ' selected' : '') + '>' + t[1] + '</option>'; }).join('') + '</select></div>' +
       '<div><label for="aStatus">Paid / unpaid</label><select id="aStatus">' +
-        [['all', 'Paid + unpaid'], ['paid', 'Paid'], ['unpaid', 'Unpaid (due)']].map(function (t) {
+        [['all', 'Paid + unpaid'], ['paid', 'Paid'], ['unpaid', 'Unpaid (due)'], ['cancelled', 'Cancelled entries']].map(function (t) {
           return '<option value="' + t[0] + '"' + (acc.status === t[0] ? ' selected' : '') + '>' + t[1] + '</option>'; }).join('') + '</select></div></div>' +
       '<label for="aVendor">Vendor</label><input id="aVendor" list="aVendors" placeholder="Any vendor" value="' + esc(acc.vendor) + '">' +
       '<datalist id="aVendors">' + listFor('VENDOR').map(function (x) { return '<option value="' + esc(x) + '">'; }).join('') + '</datalist>' +
@@ -1105,12 +1318,16 @@
     var add = r.kind === 'Voucher'
       ? (!r.voucherUrl ? addPhotoBtn('voucher', r.id, 'voucher', r.outletId) : '') + (!r.billUrl ? addPhotoBtn('voucher', r.id, 'bill', r.outletId) : '')
       : (!r.billUrl ? addPhotoBtn('dueBill', r.id, 'bill', r.outletId) : '');
+    if (r.cancelled) add = '';
+    var tools = r.cancelled ? '<div class="sub"><span class="pill bad">Cancelled</span> ' + esc(r.cancelled) + '</div>'
+      : (add || isManager() ? '<div class="sub" style="margin-top:6px">' + add +
+        (isManager() && r.kind !== 'Voucher' && r.status === 'Due' ? '<button class="btn sm light" data-paid="' + esc(r.id) + '" data-plabel="' + esc(r.vendor + ' · ' + inr(r.amount)) + '">Mark paid</button> ' : '') +
+        editBtn(r.kind === 'Voucher' ? 'voucher' : 'dueBill', r.id) + '</div>' : '');
     return '<div class="item"><div class="main"><b>' + esc(r.vendor) + (r.category ? ' · ' + esc(r.category) : '') + '</b>' +
       '<div class="sub">' + esc(r.date) + ' · ' + esc(r.id) + (r.booklet ? ' · Booklet ' + esc(r.booklet) : '') + (r.ref ? ' · Ref ' + esc(r.ref) : '') + ' · ' + esc(r.outlet) + '</div>' +
       '<div class="sub"><span class="pill' + (r.kind === 'Voucher' ? '' : r.status === 'Due' ? ' warn' : ' ok') + '">' + esc(r.kind === 'Voucher' ? r.status : r.kind + ' · ' + r.status) + '</span>' +
       (r.description ? ' · ' + esc(r.description) : '') + (links ? ' · ' + links : '') + '</div>' +
-      (add || isManager() ? '<div class="sub" style="margin-top:6px">' + add + editBtn(r.kind === 'Voucher' ? 'voucher' : 'dueBill', r.id) + '</div>' : '') +
-      '</div><div class="amt">' + inr(r.amount) + '</div></div>';
+      tools + '</div><div class="amt"' + (r.cancelled ? ' style="text-decoration:line-through;color:var(--muted)"' : '') + '>' + inr(r.amount) + '</div></div>';
   }
 
   /** Same matching as the server's search, so the PDF holds exactly what is on screen. */
@@ -1125,15 +1342,17 @@
     var q = (acc.q || '').toLowerCase();
     var rows = q ? full.rows.filter(function (r) { return accMatches(r, q); }) : full.rows;
     var d = { from: full.from, to: full.to, rows: rows, total: 0, paidTotal: 0 };
-    rows.forEach(function (r) { d.total += r.amount; if (r.paid !== false && (r.kind === 'Voucher' || /^Paid/.test(r.status))) d.paidTotal += r.amount; });
+    rows.forEach(function (r) { d.total += r.amount; if (!r.cancelled && r.paid !== false && (r.kind === 'Voucher' || /^Paid/.test(r.status))) d.paidTotal += r.amount; });
+    var showingCancelled = acc.status === 'cancelled';
     d.unpaidTotal = d.total - d.paidTotal;
     var groups = groupRows(d.rows, acc.group);
     var vCount = d.rows.filter(function (r) { return r.kind === 'Voucher'; }).length;
     var missing = d.rows.filter(function (r) { return r.kind === 'Voucher' ? (!r.voucherUrl || !r.billUrl) : !r.billUrl; }).length;
     el.innerHTML = '<div class="card"><div class="stat"><span>' + esc(d.from) + ' → ' + esc(d.to) + '</span><b>' + inr(d.total) + '</b></div>' +
       '<div class="stat"><span>Vouchers / bills</span><span>' + vCount + ' / ' + (d.rows.length - vCount) + '</span></div>' +
+      (showingCancelled ? '<div class="stat"><span>Showing</span><span class="pill bad">Cancelled entries — not counted anywhere</span></div>' :
       '<div class="stat"><span>Paid</span><span style="color:var(--ok)">' + inr(d.paidTotal) + '</span></div>' +
-      '<div class="stat"><span>Unpaid (due)</span><span style="color:var(--warn)">' + inr(d.unpaidTotal) + '</span></div>' +
+      '<div class="stat"><span>Unpaid (due)</span><span style="color:var(--warn)">' + inr(d.unpaidTotal) + '</span></div>') +
       (q ? '<div class="stat"><span>Search</span><span class="pill">"' + esc(acc.q) + '" · ' + rows.length + ' found</span></div>' : '') +
       (missing ? '<div class="stat"><span>Missing a photo</span><span class="pill warn">' + missing + '</span></div>' : '') +
       '<div class="row" style="margin-top:10px"><div><button type="button" class="btn light" id="accCsv">⬇ Excel (CSV)</button></div>' +
@@ -1153,13 +1372,14 @@
     };
     bindAddPhoto(el, function () { drawAccounts(full); });
     bindEdit(el, loadAccounts);
+    bindPaid(el, loadAccounts);
   }
 
   function accTitle(d) {
     var o = acc.outletId === 'ALL' ? 'All outlets' : ((activeOutlets().filter(function (x) { return x.id === acc.outletId; })[0] || {}).name || '');
     var g = { date: 'Date wise', vendor: 'Vendor wise', voucher: 'Voucher wise' }[acc.group];
     var t = { all: 'Bills + vouchers', bills: 'Bills', vouchers: 'Vouchers' }[acc.type] || '';
-    var st = { all: '', paid: ' · paid', unpaid: ' · unpaid' }[acc.status] || '';
+    var st = { all: '', paid: ' · paid', unpaid: ' · unpaid', cancelled: ' · CANCELLED' }[acc.status] || '';
     return o + ' — ' + t + st + (acc.vendor ? ' · ' + acc.vendor : '') + (acc.q ? ' · "' + acc.q + '"' : '') + ' — ' + g + ' — ' + d.from + ' to ' + d.to;
   }
 
@@ -1217,7 +1437,7 @@
       (isAdmin() ? '<div class="card"><h2>Admin</h2>' +
         '<a class="btn light" href="#/admin/outlets">🏪 Outlets</a>' +
         '<a class="btn light" href="#/admin/users">👤 Users & logins</a>' +
-        '<a class="btn light" href="#/admin/lists">📋 Vendors, categories, payment modes</a>' +
+        '<a class="btn light" href="#/admin/lists">📋 Vendors, categories, payment modes, platforms</a>' +
         '<a class="btn light" href="#/admin/settings">⚙ Settings & share link</a></div>' : '') +
       '<div class="card"><button class="btn light" id="refresh">↻ Refresh outlets & lists</button>' +
       '<button class="btn danger" id="logout">Log out</button>' +
@@ -1386,7 +1606,7 @@
   function viewAdminLists() {
     var items = (state.boot.lists[listTab] || []).slice().sort(function (a, b) { return a.value.localeCompare(b.value); });
     $app.innerHTML = header('Lists', { back: '#/more', sub: false }) +
-      '<div class="seg">' + [['VENDOR', 'Vendors'], ['CATEGORY', 'Categories'], ['PAYMENT_MODE', 'Payment modes']].map(function (t) {
+      '<div class="seg">' + [['VENDOR', 'Vendors'], ['CATEGORY', 'Categories'], ['PAYMENT_MODE', 'Pay modes'], ['PLATFORM', 'Platforms']].map(function (t) {
         return '<button data-l="' + t[0] + '" class="' + (listTab === t[0] ? 'on' : '') + '">' + t[1] + '</button>';
       }).join('') + '</div>' +
       '<form class="card" id="lf"><div class="row"><input id="lv" placeholder="Add new…" required><button class="btn sm accent" style="flex:0 0 auto">Add</button></div></form>' +

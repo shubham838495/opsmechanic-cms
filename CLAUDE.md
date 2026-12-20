@@ -77,6 +77,9 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
   - Only vouchers whose `Payment_Mode` is in `IMPREST_PAYMENT_MODES` reduce the cash. UPI does not.
   - To reimburse = imprest amount − closing.
 - **Banking due** (`bankingLedger_`): opening banking due + `Cash_Added_For_Banking` − `Deposit` − reimbursements with mode `From cafe cash` (`CAFE_CASH_MODE`).
+  - Due bills paid later with `Pay_Mode` exactly `Imprest Cash` leave the imprest on `Paid_On`.
+- **Platforms** (`bankingLedger_`): daily cash keeps per-platform sales as JSON in `Platform_Sales` (`platformSales_`); `Platform_Payouts` rows (`PAY-…`) are money a platform paid into the bank. Pending per platform = earlier sales − earlier payouts + month's sales − month's payouts. Platform names come from the `PLATFORM` list.
+- **Cancelled entries** (`cancelRecord_`, ADMIN/MANAGER): the row stays with text in its `Cancelled` column and is logged. Every total, balance, history, hint and duplicate check reads entries through `liveAll_`, never `readAll_`; Accounts shows them only with status `cancelled`.
 - **Expense head** = `Category || Vendor_Name || 'Other'`. Category is optional.
 - **Booklet numbers** (`Booklet_No`) are optional and unique per outlet. The server rejects repeats. The app suggests the next number from `bootstrap.hints`.
 
@@ -90,7 +93,8 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
 **Front end** (`web/js/app.js`).
 - It is a single hash router (`render()`), and each `view*` function writes `$app.innerHTML`.
 - `state.boot` caches the `bootstrap` response: user, outlets, lists, hints and settings.
-- Use the existing helpers: `esc`, `inr`, `toast`, `busy`, `apiError`, `listFor`, `addPhotoBtn`/`bindAddPhoto` and `editBtn`/`bindEdit`.
+- Use the existing helpers: `esc`, `inr`, `toast`, `busy`, `apiError`, `listFor`, `addPhotoBtn`/`bindAddPhoto`, `editBtn`/`bindEdit` (the editor also holds Cancel entry) and `payDue`/`bindPaid`.
+- The home **Bill / voucher** form (`#/new/bill`) saves a `voucher` when *Paid now* and a `dueBill` when *Unpaid*; the old `#/new/voucher` and `#/new/dueBill` routes still work.
 
 ## Gotchas
 

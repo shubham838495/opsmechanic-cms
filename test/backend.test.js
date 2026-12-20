@@ -432,4 +432,95 @@ ok('edit: manager and admin can correct entries, staff cannot; every change is l
   }
 });
 
+ok('cancel: manager/admin only, reason required, row kept but counted nowhere, logged', () => {
+  const sv = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Cancel Test', code: 'CXL', area: 'Indore', openingImprest: 5000 } });
+  const o = sv.data.outlets.find((x) => x.code === 'CXL');
+  const pic = { voucher: { data: tinyJpeg, mime: 'image/jpeg' } };
+  const v = g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'cxlcxlcx-1', outletId: o.id, date: today, vendor: 'Oops Co', amount: 800, bookletNo: '0700', paymentMode: 'Imprest Cash', photos: pic } });
+  assert(v.ok, JSON.stringify(v));
+  const dc = g.post({ action: 'submitDailyCash', token: A(), data: { clientId: 'cxlcxlcx-2', outletId: o.id, date: today, cashAdded: 900, deposit: 0 } });
+  assert(dc.ok);
+  const month = today.slice(0, 7);
+  assert.strictEqual(g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data.spent, 800);
+  const staff = g.post({ action: 'login', data: { username: 'usha2', password: 'pass1' } }).data.token;
+  assert.strictEqual(g.post({ action: 'cancelRecord', token: staff, data: { kind: 'voucher', id: v.data.id, reason: 'x' } }).code, 'FORBIDDEN');
+  assert.strictEqual(g.post({ action: 'cancelRecord', token: A(), data: { kind: 'voucher', id: v.data.id } }).code, 'VALIDATION', 'reason required');
+  const c = g.post({ action: 'cancelRecord', token: A(), data: { kind: 'voucher', id: v.data.id, reason: 'entered twice' } });
+  assert(c.ok && !c.data.already, JSON.stringify(c));
+  assert(g.post({ action: 'cancelRecord', token: A(), data: { kind: 'voucher', id: v.data.id, reason: 'again' } }).data.already);
+  assert(g.post({ action: 'cancelRecord', token: A(), data: { kind: 'dailyCash', id: dc.data.id, reason: 'wrong day' } }).ok);
+  const row = g.readAll_('Vouchers').find((x) => x.Voucher_ID === v.data.id);
+  assert(/by admin — entered twice/.test(row.Cancelled), row.Cancelled);
+  const L = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data;
+  assert.strictEqual(L.spent, 0); assert.strictEqual(L.lines.length, 0); assert.strictEqual(L.banking.collected, 0);
+  const base = { outletId: o.id, from: today, to: today };
+  assert.strictEqual(g.post({ action: 'accounts', token: A(), data: base }).data.rows.length, 0);
+  const cx = g.post({ action: 'accounts', token: A(), data: Object.assign({ status: 'cancelled' }, base) }).data;
+  assert.deepStrictEqual(cx.rows.map((r) => r.id), [v.data.id]); assert(cx.rows[0].cancelled);
+  assert.strictEqual(g.post({ action: 'history', token: A(), data: { outletId: o.id } }).data.vouchers.length, 0);
+  assert.strictEqual(g.post({ action: 'editRecord', token: A(), data: { kind: 'voucher', id: v.data.id, reason: 'x', changes: { Amount_INR: 5 } } }).code, 'VALIDATION');
+  // A cancelled entry frees its booklet no. and its day for the right entry.
+  assert(g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'cxlcxlcx-3', outletId: o.id, date: today, vendor: 'Right Co', amount: 80, bookletNo: '0700', photos: pic } }).ok);
+  assert(g.post({ action: 'submitDailyCash', token: A(), data: { clientId: 'cxlcxlcx-4', outletId: o.id, date: today, cashAdded: 950, deposit: 0 } }).ok);
+  assert(g.readAll_('Logs').some((l) => l.Action === 'cancelRecord' && /Oops Co/.test(l.Details)));
+});
+
+ok('due bill paid later: payment details kept; paid in imprest cash comes out of the imprest', () => {
+  const o = g.readAll_('Outlets').find((x) => x.Outlet_Code === 'CXL');
+  const month = today.slice(0, 7);
+  const add = (cid, amt) => g.post({ action: 'submitDueBill', token: A(), data: { clientId: cid, outletId: o.Outlet_ID, date: today, vendor: 'Credit Co', amount: amt, billNo: 'CC-' + cid.slice(-1) } }).data.id;
+  const b1 = add('duepaydu-1', 600), b2 = add('duepaydu-2', 250);
+  const before = g.post({ action: 'imprest', token: A(), data: { outletId: o.Outlet_ID, month } }).data.spent;
+  assert(g.post({ action: 'markDuePaid', token: A(), data: { billId: b1, paidOn: today, payMode: 'Imprest Cash', payRef: 'V-0701' } }).ok);
+  assert(g.post({ action: 'markDuePaid', token: A(), data: { billId: b2, paidOn: today, payMode: 'UPI', payRef: 'UTR998' } }).ok);
+  const L = g.post({ action: 'imprest', token: A(), data: { outletId: o.Outlet_ID, month } }).data;
+  assert.strictEqual(L.spent - before, 600, 'only the imprest-cash payment reduces the imprest');
+  assert(L.lines.some((l) => l.ref === b1 && l.src === 'dueBill'));
+  const acc = g.post({ action: 'accounts', token: A(), data: { outletId: o.Outlet_ID, from: today, to: today, type: 'bills' } }).data;
+  const r2 = acc.rows.find((r) => r.id === b2);
+  assert(r2.paid && /UPI · UTR998/.test(r2.status), r2.status);
+  // Back to Due clears the payment details.
+  assert(g.post({ action: 'editRecord', token: A(), data: { kind: 'dueBill', id: b2, reason: 'not paid yet', changes: { Status: 'DUE' } } }).ok);
+  const nb = g.readAll_('Due_Bills').find((b) => b.Bill_ID === b2);
+  assert.strictEqual(nb.Pay_Mode, ''); assert.strictEqual(nb.Paid_On, '');
+  assert.strictEqual(g.post({ action: 'editRecord', token: A(), data: { kind: 'dueBill', id: b2, reason: 'x', changes: { Pay_Mode: 'UPI' } } }).code, 'VALIDATION');
+});
+
+ok('banking sheet: platform sales on daily cash, payouts, pending per platform', () => {
+  const boot = g.post({ action: 'bootstrap', token: A() }).data;
+  assert.deepStrictEqual(boot.lists.PLATFORM.map((l) => l.value), ['Card', 'UPI', 'Swiggy', 'Zomato']);
+  const sv = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Platform Test', code: 'PLT', area: 'Indore', openingImprest: 0, openingBankingDue: 0 } });
+  const o = sv.data.outlets.find((x) => x.code === 'PLT');
+  const month = today.slice(0, 7), prev = g.prevMonth_(month);
+  const dc = (cid, date, cash, platforms) => g.post({ action: 'submitDailyCash', token: A(), data: { clientId: cid, outletId: o.id, date, cashAdded: cash, deposit: 0, platforms } });
+  assert(dc('platplat-1', prev + '-20', 1000, { Swiggy: 2000, Card: '' }).ok);
+  assert(dc('platplat-2', today, 3000, { Card: '1500', Swiggy: 2500, Zomato: 0 }).ok);
+  assert.strictEqual(dc('platplat-3', yesterday, 10, { Card: -5 }).code, 'VALIDATION');
+  assert.strictEqual(g.readAll_('Daily_Cash').find((r) => r.Client_ID === 'platplat-2').Platform_Sales, '{"Card":1500,"Swiggy":2500}');
+  const po = (cid, date, platform, amount) => g.post({ action: 'submitPayout', token: A(), data: { clientId: cid, outletId: o.id, date, platform, amount, refNo: 'UTR-' + cid.slice(-1) } });
+  assert(po('paypaypa-1', prev + '-25', 'Swiggy', 1800).ok);
+  const p2 = po('paypaypa-2', today, 'Card', 1450);
+  assert(p2.ok && /^PAY-PLT-\d{6}-001$/.test(p2.data.id), JSON.stringify(p2));
+  assert.strictEqual(po('paypaypa-3', today, '', 5).code, 'VALIDATION');
+  const B = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data.banking;
+  const by = {}; B.platforms.forEach((p) => { by[p.name] = [p.opening, p.sales, p.received, p.pending]; });
+  assert.deepStrictEqual(by.Swiggy, [200, 2500, 0, 2700]);
+  assert.deepStrictEqual(by.Card, [0, 1500, 1450, 50]);
+  assert.deepStrictEqual(B.platformNames, ['Card', 'Swiggy'], 'list order');
+  assert.strictEqual(B.totalSales, 7000); assert.strictEqual(B.platformPending, 2750);
+  assert.strictEqual(B.days.find((x) => x.date === today).payouts.Card, 1450);
+  // Correct the platform sales, cancel the payout.
+  const dcid = g.readAll_('Daily_Cash').find((r) => r.Client_ID === 'platplat-2').Entry_ID;
+  assert(g.post({ action: 'editRecord', token: A(), data: { kind: 'dailyCash', id: dcid, reason: 'card typo', changes: { Platform_Sales: { Card: 1600, Swiggy: 2500 } } } }).ok);
+  assert(g.post({ action: 'cancelRecord', token: A(), data: { kind: 'payout', id: p2.data.id, reason: 'wrong outlet' } }).ok);
+  const B2 = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data.banking;
+  assert.deepStrictEqual(B2.platforms.find((p) => p.name === 'Card').pending, 1600);
+  g.post({ action: 'buildImprestSheet', token: A(), data: { outletId: o.id, month } });
+  const rows = g.__state.books.BOOK1.getSheetByName('PLT ' + month).rows;
+  const head = rows.find((x) => x[0] === 'BANKING SHEET (date wise)');
+  assert.deepStrictEqual(head.slice(5, 10), ['Card sales', 'Swiggy sales', 'Total sales', 'Card paid to bank', 'Swiggy paid to bank']);
+  assert(rows.some((x) => x[0] === 'Swiggy' && x[4] === 2700));
+  assert(g.post({ action: 'history', token: A(), data: { outletId: o.id } }).data.payouts.every((p) => p.Payout_ID !== p2.data.id), 'cancelled payout hidden');
+});
+
 console.log('\n' + pass + ' backend checks passed');

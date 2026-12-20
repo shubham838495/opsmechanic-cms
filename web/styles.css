@@ -118,3 +118,9 @@ textarea { min-height: 70px; resize: vertical; }
 .edit-card { max-height: 88vh; overflow-y: auto; }
 .card.search { padding: 8px; }
 .card.search input { margin: 0; }
+.tbl { overflow-x: auto; -webkit-overflow-scrolling: touch; margin: 0 -4px; }
+.tbl table { border-collapse: collapse; font-size: 12px; min-width: 100%; }
+.tbl th, .tbl td { padding: 6px 6px; border-bottom: 1px solid #e2e8f0; white-space: nowrap; text-align: left; }
+.tbl th { background: #0f172a; color: #fff; font-weight: 600; }
+.tbl .n { text-align: right; }
+.tbl tfoot td { font-weight: 700; border-top: 2px solid #0f172a; background: #dbeafe; }

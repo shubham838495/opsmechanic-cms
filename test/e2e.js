@@ -23,13 +23,13 @@ const { start } = require('./server');
   await page.reload();
   await page.fill('#u', 'ushanagar'); await page.fill('#p', '1234');
   await page.click('button[type=submit]');
-  await page.waitForSelector('text=Petty voucher');
+  await page.waitForSelector('text=Bill / voucher');
   await page.screenshot({ path: shots + '/1-home.png' });
   console.log('  ✓ login + home');
 
   await page.evaluate(() => navigator.serviceWorker.ready);
   await ctx.setOffline(true);
-  await page.click('text=Petty voucher');
+  await page.click('text=Bill / voucher');
   await page.selectOption('#vendor', '__new');
   await page.fill('#vendorNew', 'Milk Dairy');
   
@@ -39,7 +39,7 @@ const { start } = require('./server');
   await page.waitForSelector('#ph-voucher img');
   await page.screenshot({ path: shots + '/2-form.png', fullPage: true });
   await page.click('button[type=submit]');
-  await page.waitForSelector('text=Petty voucher');
+  await page.waitForSelector('text=Bill / voucher');
   await page.waitForSelector('#badge:not([hidden])');
   await page.waitForTimeout(1500);
   const pending = await page.evaluate(() => OM.db.all('outbox').then((a) => a.map((i) => i.status)));
@@ -50,7 +50,7 @@ const { start } = require('./server');
 
   // App reload while offline still works (service worker shell).
   await page.reload();
-  await page.waitForSelector('text=Petty voucher');
+  await page.waitForSelector('text=Bill / voucher');
   console.log('  ✓ app opens offline');
 
   await ctx.setOffline(false);
@@ -79,7 +79,7 @@ const { start } = require('./server');
   await p2.reload();
   await p2.fill('#u', 'admin'); await p2.fill('#p', api.adminPass);
   await p2.click('button[type=submit]');
-  await p2.waitForSelector('text=Petty voucher');
+  await p2.waitForSelector('text=Bill / voucher');
   await p2.goto('http://localhost:8765/#/admin/users/new');
   await p2.waitForSelector('#un');
   await p2.fill('#un', 'Region Admin'); await p2.fill('#uu', 'regionadmin'); await p2.fill('#up', '1234');
