@@ -365,4 +365,19 @@ ok('banking due = opening + cash collected − deposits − cash used to refill 
   assert.deepStrictEqual(bt.slice(0, 5), ['TOTAL', 3000, 1000, 1500, 3500]);
 });
 
+ok('same entry sent twice is saved once, even if the sheet read lags behind', () => {
+  const o = g.readAll_('Outlets').find((x) => x.Outlet_Code === 'IMP');
+  const send = () => g.post({ action: 'submitDueBill', token: A(), data: { clientId: 'twicetwice-1', outletId: o.Outlet_ID, date: today, vendor: 'Twice Co', amount: 291, billNo: '1060' } });
+  const first = send();
+  assert(first.ok && !first.data.duplicate);
+  // Simulate a stale read: hide the row from the lookup, the cache marker must still stop it.
+  const real = g.findByClientId_;
+  g.findByClientId_ = () => null;
+  const second = send();
+  g.findByClientId_ = real;
+  assert(second.ok && second.data.duplicate, JSON.stringify(second));
+  assert.strictEqual(second.data.id, first.data.id);
+  assert.strictEqual(g.readAll_('Due_Bills').filter((r) => r.Client_ID === 'twicetwice-1').length, 1);
+});
+
 console.log('\n' + pass + ' backend checks passed');

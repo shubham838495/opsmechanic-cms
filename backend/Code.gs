@@ -582,7 +582,17 @@ function saveRecord_(sheetName, prefix, d, user, buildFields, photoColumns) {
   var lock = LockService.getScriptLock();
   lock.waitLock(30000);
   try {
+    // The same entry can arrive twice a moment apart (phone retry, background upload).
+    // flush() drops this run's cached sheet reads so the row another run just added is seen,
+    // and the cache marker catches it even if the sheet read is still behind.
+    SpreadsheetApp.flush();
+    var cache = CacheService.getScriptCache();
+    var marker = 'cid_' + sheetName + '_' + clientId;
     var again = findByClientId_(sheetName, clientId);
+    if (!again && cache.get(marker)) {
+      savedFiles.forEach(function (f) { f.setTrashed(true); });
+      return { id: cache.get(marker), duplicate: true };
+    }
     if (again) {
       savedFiles.forEach(function (f) { f.setTrashed(true); });
       return { id: again[idCol], duplicate: true, record: publicRecord_(again) };
@@ -599,6 +609,8 @@ function saveRecord_(sheetName, prefix, d, user, buildFields, photoColumns) {
     row.Created_On_Device = clean_(d.createdAt);
     row.Synced_At = nowStamp_();
     appendObj_(sheetName, row);
+    SpreadsheetApp.flush();
+    cache.put(marker, id, 21600);
     if (row.Vendor_Name) rememberVendor_(String(row.Vendor_Name), row.Outlet_ID);
     SpreadsheetApp.flush();
     log_('INFO', sheetName, user.Username, 'Saved ' + id, '');
