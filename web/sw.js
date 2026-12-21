@@ -1,12 +1,15 @@
 /* Outlet CMS — service worker: offline app shell + background upload. */
-var VERSION = 'om-cms-v15';
+var VERSION = 'om-cms-v16';
 var SHELL = ['./', 'index.html', 'styles.css', 'config.js', 'js/core.js', 'js/crop.js', 'js/app.js',
   'manifest.webmanifest', 'icons/icon-192.png', 'icons/icon-512.png'];
 
 importScripts('config.js', 'js/core.js');
 
 self.addEventListener('install', function (e) {
-  e.waitUntil(caches.open(VERSION).then(function (c) { return c.addAll(SHELL); }).then(function () { return self.skipWaiting(); }));
+  // cache: 'reload' skips the browser's HTTP cache, so a new version never stores an old app.js copy.
+  e.waitUntil(caches.open(VERSION).then(function (c) {
+    return c.addAll(SHELL.map(function (u) { return new Request(u, { cache: 'reload' }); }));
+  }).then(function () { return self.skipWaiting(); }));
 });
 
 self.addEventListener('activate', function (e) {

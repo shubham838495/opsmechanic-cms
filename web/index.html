@@ -11,11 +11,14 @@
   <link rel="apple-touch-icon" href="icons/icon-192.png">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Outlet CMS">
+  <!-- every API call goes to Apps Script, which answers through a redirect to googleusercontent: open both connections early -->
+  <link rel="preconnect" href="https://script.google.com" crossorigin>
+  <link rel="preconnect" href="https://script.googleusercontent.com" crossorigin>
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <div id="net" class="net" hidden></div>
-  <main id="app" aria-live="polite"><div class="boot">Loading…</div></main>
+  <main id="app" aria-live="polite"><div class="boot"><div class="spin"></div>Opening Outlet CMS…</div></main>
   <nav id="tabs" class="tabs" hidden>
     <a href="#/home" data-tab="home"><span class="ti">⌂</span>Home</a>
     <a href="#/uploads" data-tab="uploads"><span class="ti">⇪</span>Uploads<b id="badge" hidden></b></a>

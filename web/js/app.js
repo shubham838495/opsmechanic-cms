@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.4.0';
+  var APP_VERSION = '1.5.0';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -109,6 +109,46 @@
   function apiError(err) {
     if (err instanceof OM.api.ApiError && err.code === 'AUTH') { logout(true); return; }
     toast(err.message || String(err), true);
+  }
+
+  // ───────────── read cache: show the saved copy at once, ask the server only when it may be out of date ─────────────
+
+  /** A saved read younger than this, with no write since, is shown without calling the server (each call is 1–3 s). */
+  var FRESH_MS = 60000;
+  /** Calls that only read. Any other successful call changes data, so every saved read becomes out of date. */
+  var READ_ACTIONS = { bootstrap: 1, history: 1, imprest: 1, accounts: 1, getRecord: 1, listUsers: 1, photosPdf: 1, login: 1, buildImprestSheet: 1 };
+  state.dirtyAt = Date.now();   // copies saved before this app start are always refreshed once
+  function markDirty() { state.dirtyAt = Date.now(); }
+  function isFresh(cached) {
+    if (!cached || !cached.fetchedAt) return false;
+    var at = Date.parse(cached.fetchedAt);
+    return at > state.dirtyAt && Date.now() - at < FRESH_MS;
+  }
+  (function () {
+    var raw = OM.api.call;
+    OM.api.call = function (action) {
+      var p = raw.apply(null, arguments);
+      if (!READ_ACTIONS[action]) p.then(markDirty, function () {});
+      return p;
+    };
+  })();
+
+  /** Grey placeholder rows while a screen loads (keeps the layout from jumping). */
+  function skeleton(rows) {
+    var h = '';
+    for (var i = 0; i < (rows || 4); i++) h += '<div class="sk-row"><div class="sk-main"><i class="sk w60"></i><i class="sk w90"></i></div><i class="sk w20"></i></div>';
+    return '<div class="card" aria-busy="true" aria-label="Loading">' + h + '</div>';
+  }
+  /** "Updated 2 min ago" line under a list; says so plainly when it is an old copy. */
+  function freshNote(at, stale, offline) {
+    if (stale) return '<p class="fresh muted center"><span class="dot dot-warn"></span>Saved copy · refreshing…</p>';
+    if (offline) return '<p class="fresh muted center"><span class="dot dot-bad"></span>Saved copy from ' + esc(ago(at)) + ' · could not refresh</p>';
+    return '<p class="fresh muted center"><span class="dot dot-ok"></span>Updated ' + esc(ago(at)) + '</p>';
+  }
+  /** Error card with a Try again button. */
+  function loadError(msg, hint, retryId) {
+    return '<div class="card empty"><div class="empty-ic">⚠</div><p>' + esc(msg) + '</p>' + (hint ? '<p class="muted">' + esc(hint) + '</p>' : '') +
+      '<button type="button" class="btn light" id="' + retryId + '">↻ Try again</button></div>';
   }
 
   // ───────────── photo capture + compression ─────────────
@@ -326,7 +366,7 @@
   function openEditor(kind, id, after) {
     var ov = document.createElement('div');
     ov.className = 'sheet';
-    ov.innerHTML = '<div class="sheet-card edit-card"><h2>Correct entry</h2><p class="muted">' + esc(id) + '</p><div id="edBody" class="empty">Loading…</div></div>';
+    ov.innerHTML = '<div class="sheet-card edit-card"><h2>Correct entry</h2><p class="muted">' + esc(id) + '</p><div id="edBody">' + skeleton(3) + '</div></div>';
     document.body.appendChild(ov);
     function close() { ov.remove(); }
     ov.addEventListener('click', function (e) { if (e.target === ov) close(); });
@@ -525,8 +565,11 @@
       return s;
     }).catch(function (e) { toast('Upload error: ' + e.message, true); })
       .then(function (s) {
+        var before = state.pending + '|' + state.failed;
+        if (s && s.sent) markDirty();
         return refreshCounts().then(function () {
-          rerenderIfLive();
+          // Redraw only when something changed: the old code redrew Home every minute and jumped it to the top.
+          if ((s && (s.sent || s.failed)) || before !== state.pending + '|' + state.failed) rerenderIfLive();
           // Balance changes once an entry reaches the server: refresh the open Imprest screen.
           if (s && s.sent && /^#\/imprest/.test(location.hash)) viewImprest();
           if (s && s.sent) refreshBoot().catch(function () {});   // pick up vendors added from other phones
@@ -610,10 +653,26 @@
     return OM.db.put('kv', boot, 'boot');
   }
 
+  /**
+   * Fetches bootstrap again. Calls made while one is on the way share it (plus one more afterwards, so
+   * nothing saved meanwhile is missed). Resolves true when outlets / lists / hints actually changed.
+   */
+  var bootJob = null, bootAgain = false;
   function refreshBoot() {
-    return OM.api.call('bootstrap', {}).then(saveBoot).catch(function (e) {
+    if (bootJob) { bootAgain = true; return bootJob; }
+    var old = state.boot ? JSON.stringify(state.boot) : '';
+    bootJob = OM.api.call('bootstrap', {}).then(function (b) {
+      var changed = JSON.stringify(b) !== old;
+      return (changed ? saveBoot(b) : Promise.resolve()).then(function () { return changed; });
+    }).catch(function (e) {
       if (e instanceof OM.api.ApiError && e.code === 'AUTH') logout(true);
+      return false;
+    }).then(function (changed) {
+      bootJob = null;
+      if (bootAgain) { bootAgain = false; return refreshBoot().then(function (c2) { return changed || c2; }); }
+      return changed;
     });
+    return bootJob;
   }
 
   // ───────────── home ─────────────
@@ -633,29 +692,31 @@
       var syncLine = state.failed ? '<span class="pill bad">' + state.failed + ' need attention</span>'
         : state.pending ? '<span class="pill warn">' + state.pending + ' waiting</span>'
         : '<span class="pill ok">All uploaded</span>';
+      // One glance: upload state + today's spend, then the big buttons.
+      var strip = '<a class="strip' + (state.failed ? ' bad' : state.pending ? ' warn' : '') + '" href="#/uploads">' +
+        '<span class="dot ' + (state.failed ? 'dot-bad' : state.pending ? 'dot-warn' : 'dot-ok') + '"></span>' +
+        '<span class="strip-t">' + (state.failed ? state.failed + ' need attention' : state.pending ? state.pending + ' waiting to upload' : 'All uploaded') +
+        '<small>Checked ' + esc(sync ? ago(sync.at) : 'never') + '</small></span>' +
+        '<span class="strip-n"><b>' + inr(total) + '</b><small>' + vToday.length + ' voucher' + (vToday.length === 1 ? '' : 's') + ' today · this phone</small></span></a>';
 
-      $app.innerHTML = header('Hi, ' + state.boot.user.name, { outletPicker: true }) +
+      $app.innerHTML = header('Hi, ' + state.boot.user.name, { outletPicker: true }) + strip +
         '<div class="grid2">' +
-        '<a class="big" href="#/new/bill"><span class="ic">🧾</span><b>Bill / voucher</b><span>Paid now or due (unpaid)</span></a>' +
+        '<a class="big primary" href="#/new/bill"><span class="ic">🧾</span><span class="tx"><b>Bill / voucher</b><span>Paid now or due (unpaid)</span></span><span class="go">›</span></a>' +
         '<a class="big" href="#/new/dailyCash"><span class="ic">💰</span><b>Daily cash</b><span>Cash, other sales, expenses, deposit</span></a>' +
         (salesCashCafe(o) ? '' : '<a class="big" href="#/new/reimburse"><span class="ic">🔁</span><b>Imprest received</b><span>Top-up / reimbursement</span></a>') +
         (salesCashCafe(o) ? '<a class="big" href="#/imprest"><span class="ic">🏦</span><b>Banking sheet</b><span>Cash to bank & sales</span></a>'
           : '<a class="big" href="#/imprest"><span class="ic">📒</span><b>Imprest & banking</b><span>Balances & banking sheet</span></a>') +
         '<a class="big" href="#/history"><span class="ic">📊</span><b>History</b><span>Entries & due list</span></a>' +
-        '<a class="big" href="#/accounts"><span class="ic">🧾</span><b>Accounts</b><span>Vouchers & bills · export</span></a>' +
-        '</div>' + installCard() +
-        '<div class="card" style="margin-top:12px"><h2>Uploads</h2>' +
-        '<div class="stat"><span>Status</span>' + syncLine + '</div>' +
-        '<div class="stat"><span>Last upload check</span><span class="muted">' + esc(sync ? ago(sync.at) : 'never') + '</span></div>' +
-        ((state.pending || state.failed) ? '<button class="btn light" id="syncNow">⇪ Upload now</button>' : '') +
+        '<a class="big" href="#/accounts"><span class="ic">📑</span><b>Accounts</b><span>Vouchers & bills · export</span></a>' +
         '</div>' +
-        '<div class="card"><h2>Today on this phone</h2>' +
-        '<div class="stat"><span>Vouchers</span><b>' + vToday.length + '</b></div>' +
-        '<div class="stat"><span>Voucher total</span><b>' + inr(total) + '</b></div></div>';
+        ((state.pending || state.failed) ? '<div class="card" style="margin-top:12px"><h2>Uploads</h2>' +
+          '<div class="stat"><span>Status</span>' + syncLine + '</div>' +
+          '<button class="btn" id="syncNow">⇪ Upload now</button></div>' : '') +
+        installCard();
       bindOutletPicker();
       bindInstall();
       var b = document.getElementById('syncNow');
-      if (b) b.onclick = function () { busy(b, true, 'Uploading…'); kickSync(true); };
+      if (b) b.onclick = function () { busy(b, true, 'Uploading…'); kickSync(true).then(rerenderIfLive); };
     });
   }
 
@@ -926,8 +987,11 @@
           window.scrollTo(0, 0);
           return refreshCounts().then(function () { kickSync(false); });
         }
-        location.hash = type === 'reimburse' ? '#/imprest' : '#/home';
-        return refreshCounts().then(function () { render(); kickSync(false); });
+        return refreshCounts().then(function () {
+          var to = type === 'reimburse' ? '#/imprest' : '#/home';
+          if (location.hash === to) render(); else location.hash = to;   // hashchange draws it once
+          kickSync(false);
+        });
       }).catch(function (e) {
         busy(btn, false);
         errBox.textContent = /Booklet/.test(e.message) ? e.message : 'Could not save on this phone: ' + e.message + '. Free some storage and try again.';
@@ -966,7 +1030,7 @@
           : '<div class="empty">Nothing waiting ✓</div>') + '</div>' +
         '<div class="card"><h2>Recently uploaded</h2>' + (done.length ? '<div class="list">' + done.map(row).join('') + '</div>' : '<div class="empty">None yet</div>') + '</div>';
       var s = document.getElementById('syncAll');
-      if (s) s.onclick = function () { busy(s, true, 'Uploading…'); kickSync(true); };
+      if (s) s.onclick = function () { busy(s, true, 'Uploading…'); kickSync(true).then(rerenderIfLive); };
       $app.querySelectorAll('[data-retry]').forEach(function (b) {
         b.onclick = function () {
           OM.db.get('outbox', b.dataset.retry).then(function (it) {
@@ -992,28 +1056,31 @@
     var o = outlet();
     if (!o) { location.hash = '#/home'; return; }
     var key = 'history_' + o.id;
-    $app.innerHTML = header('History', { outletPicker: true }) + '<div id="hist"><div class="empty">Loading…</div></div>';
+    $app.innerHTML = header('History', { outletPicker: true }) + '<div id="hist">' + skeleton(5) + '</div>';
     bindOutletPicker();
     OM.db.get('cache', key).then(function (cached) {
+      if (isFresh(cached)) return drawHistory(cached, false);   // just fetched, nothing saved since: no server call
       if (cached) drawHistory(cached, true);
       return OM.api.call('history', { outletId: o.id, days: 45 }).then(function (data) {
         data.fetchedAt = nowIso();
         return OM.db.put('cache', data, key).then(function () { if (outlet() && outlet().id === o.id) drawHistory(data, false); });
       }).catch(function (e) {
         if (e instanceof OM.api.ApiError && e.code === 'AUTH') return logout(true);
-        if (!cached) document.getElementById('hist').innerHTML = '<div class="card empty">' + esc(e.message) + '<br>History needs internet the first time.</div>';
-        else toast('Showing saved copy — ' + e.message, true);
+        var el = document.getElementById('hist');
+        if (!el) return;
+        if (!cached) { el.innerHTML = loadError(e.message, 'History needs internet the first time.', 'histRetry'); document.getElementById('histRetry').onclick = viewHistory; }
+        else { drawHistory(cached, false, true); toast('Showing saved copy — ' + e.message, true); }
       });
     });
   }
 
-  function drawHistory(data, stale) {
+  function drawHistory(data, stale, offline) {
     var el = document.getElementById('hist');
     if (!el) return;
     var seg = '<div class="seg">' + [['vouchers', 'Vouchers'], ['due', 'Due bills'], ['daily', 'Daily cash'], ['summary', 'Summary']].map(function (t) {
       return '<button data-t="' + t[0] + '" class="' + (histTab === t[0] ? 'on' : '') + '">' + t[1] + '</button>';
     }).join('') + '</div>';
-    var note = '<p class="muted center">' + (stale ? 'Saved copy · refreshing…' : 'Updated ' + ago(data.fetchedAt)) + ' · since ' + esc(data.since) + '</p>';
+    var note = freshNote(data.fetchedAt, stale, offline) + '<p class="muted center">Since ' + esc(data.since) + '</p>';
     var html = '';
     if (histTab === 'vouchers') {
       html = data.vouchers.length ? data.vouchers.map(function (v) {
@@ -1064,8 +1131,8 @@
         (cats.length ? cats.map(function (c) { return '<div class="stat"><span>' + esc(c) + '</span><span>' + inr(byCat[c]) + '</span></div>'; }).join('') : '<div class="empty">No vouchers this month</div>');
     }
     el.innerHTML = seg + '<div class="card list">' + html + '</div>' + note;
-    el.querySelectorAll('[data-t]').forEach(function (b) { b.onclick = function () { histTab = b.dataset.t; drawHistory(data, stale); }; });
-    bindAddPhoto(el, function () { drawHistory(data, stale); });
+    el.querySelectorAll('[data-t]').forEach(function (b) { b.onclick = function () { histTab = b.dataset.t; drawHistory(data, stale, offline); }; });
+    bindAddPhoto(el, function () { drawHistory(data, stale, offline); });
     bindEdit(el, viewHistory);
     bindPaid(el, viewHistory);
   }
@@ -1091,7 +1158,7 @@
       '<div class="card"><label for="impMonth">Month</label><input id="impMonth" type="month" value="' + esc(month) + '" max="' + today().slice(0, 7) + '">' +
       (bankTab ? '<a class="btn accent" href="#/new/dailyCash">💰 Daily cash</a>'
         : '<a class="btn accent" href="#/new/reimburse" id="impAdd">🔁 Record imprest received</a>') + '</div>' +
-      '<div id="imp"><div class="empty">Loading…</div></div>';
+      '<div id="imp">' + skeleton(6) + '</div>';
     bindOutletPicker();
     $app.querySelectorAll('#impSeg [data-it]').forEach(function (b) {
       b.onclick = function () { state.impTab = b.dataset.it; viewImprest(); };
@@ -1100,6 +1167,7 @@
       if (/^\d{4}-\d{2}$/.test(ev.target.value)) { state.impMonth = ev.target.value; viewImprest(); }
     };
     OM.db.get('cache', key).then(function (cached) {
+      if (isFresh(cached)) return drawImprest(cached, false);   // just fetched, nothing saved since: no server call
       if (cached) drawImprest(cached, true);
       return OM.api.call('imprest', { outletId: o.id, month: month }).then(function (data) {
         data.fetchedAt = nowIso();
@@ -1108,13 +1176,15 @@
         });
       }).catch(function (e) {
         if (e instanceof OM.api.ApiError && e.code === 'AUTH') return logout(true);
-        if (!cached) document.getElementById('imp').innerHTML = '<div class="card empty">' + esc(e.message) + '<br>Imprest needs internet the first time.</div>';
-        else toast('Showing saved copy — ' + e.message, true);
+        var el = document.getElementById('imp');
+        if (!el) return;
+        if (!cached) { el.innerHTML = loadError(e.message, 'Imprest needs internet the first time.', 'impRetry'); document.getElementById('impRetry').onclick = viewImprest; }
+        else { drawImprest(cached, false, true); toast('Showing saved copy — ' + e.message, true); }
       });
     });
   }
 
-  function drawImprest(L, stale) {
+  function drawImprest(L, stale, offline) {
     var el = document.getElementById('imp');
     if (!el) return;
     var thisMonth = L.month === today().slice(0, 7);
@@ -1142,8 +1212,8 @@
       (isAdmin() || activeOutlets().length > 1 ? '<button class="btn light" data-build="ALL">📚 Build for all outlets</button>' : '') +
       '<div id="buildMsg" class="muted"></div></div>' : '';
     if (state.impTab === 'banking' || L.expenseFrom === 'SALES_CASH') {
-      el.innerHTML = bankingHtml(L) + tools + '<p class="muted center">' + (stale ? 'Saved copy · refreshing…' : 'Updated ' + ago(L.fetchedAt)) + '</p>';
-      bindAddPhoto(el, function () { drawImprest(L, stale); });
+      el.innerHTML = bankingHtml(L) + tools + freshNote(L.fetchedAt, stale, offline);
+      bindAddPhoto(el, function () { drawImprest(L, stale, offline); });
       bindEdit(el, viewImprest);
       bindBuild(el, L);
       return;
@@ -1167,8 +1237,8 @@
         return '<div class="stat"><span>' + esc(c) + '</span><span>' + inr(L.byCategory[c]) + '</span></div>';
       }).join('') : '<div class="empty">No expenses this month</div>') + '</div>' +
       '<div class="card list"><h2>Register</h2>' + (lines || '<div class="empty">No entries this month</div>') + '</div>' + tools +
-      '<p class="muted center">' + (stale ? 'Saved copy · refreshing…' : 'Updated ' + ago(L.fetchedAt)) + '</p>';
-    bindAddPhoto(el, function () { drawImprest(L, stale); });
+      freshNote(L.fetchedAt, stale, offline);
+    bindAddPhoto(el, function () { drawImprest(L, stale, offline); });
     bindEdit(el, viewImprest);
     var tb = document.getElementById('toBank');
     if (tb) tb.onclick = function () { state.impTab = 'banking'; viewImprest(); };
@@ -1275,7 +1345,7 @@
       '<div class="card search"><input id="aQ" type="search" placeholder="🔍 Search: number, booklet no., vendor, item, amount…" value="' + esc(acc.q) + '"></div>' +
       '<div class="seg" id="accG">' + [['date', 'Date wise'], ['vendor', 'Vendor wise'], ['voucher', 'Voucher wise']].map(function (t) {
         return '<button type="button" data-g="' + t[0] + '" class="' + (acc.group === t[0] ? 'on' : '') + '">' + t[1] + '</button>'; }).join('') + '</div>' +
-      '<div id="accOut"><div class="empty">Loading…</div></div>';
+      '<div id="accOut">' + skeleton(5) + '</div>';
     document.getElementById('accF').onsubmit = function (e) {
       e.preventDefault();
       var o = document.getElementById('aOut');
@@ -1301,15 +1371,35 @@
     loadAccounts();
   }
 
+  /**
+   * Shows the last list saved for these same filters at once, then asks the server (skipped when that copy
+   * is under a minute old and nothing was saved since). Only the latest filter set is kept on the phone.
+   */
   function loadAccounts() {
     var el = document.getElementById('accOut');
-    el.innerHTML = '<div class="empty">Loading…</div>';
-    OM.api.call('accounts', { outletId: acc.outletId, from: acc.from, to: acc.to, vendor: acc.vendor, type: acc.type, status: acc.status }).then(function (d) {
-      acc.data = d;
-      if (document.getElementById('accOut')) drawAccounts(d);
-    }).catch(function (e) {
-      if (e instanceof OM.api.ApiError && e.code === 'AUTH') return logout(true);
-      el.innerHTML = '<div class="card empty">' + esc(e.message) + '</div>';
+    if (!el) return;
+    var q = { outletId: acc.outletId, from: acc.from, to: acc.to, vendor: acc.vendor, type: acc.type, status: acc.status };
+    var sig = JSON.stringify(q);
+    var job = acc.job = {};
+    OM.db.get('cache', 'accounts_last').then(function (c) {
+      var cached = c && c.sig === sig ? c.data : null;
+      if (job !== acc.job) return;
+      if (cached) { acc.data = cached; drawAccounts(cached, isFresh(cached) ? '' : 'stale'); }
+      else el.innerHTML = skeleton(5);
+      if (isFresh(cached)) return;
+      return OM.api.call('accounts', q).then(function (d) {
+        d.fetchedAt = nowIso();
+        OM.db.put('cache', { sig: sig, data: d }, 'accounts_last').catch(function () {});
+        if (job !== acc.job) return;
+        acc.data = d;
+        if (document.getElementById('accOut')) drawAccounts(d, '');
+      }).catch(function (e) {
+        if (e instanceof OM.api.ApiError && e.code === 'AUTH') return logout(true);
+        if (job !== acc.job || !document.getElementById('accOut')) return;
+        if (cached) { drawAccounts(cached, 'offline'); toast('Showing saved copy — ' + e.message, true); return; }
+        el.innerHTML = loadError(e.message, 'Accounts needs internet.', 'accRetry');
+        document.getElementById('accRetry').onclick = loadAccounts;
+      });
     });
   }
 
@@ -1354,9 +1444,11 @@
       .join(' ').toLowerCase().indexOf(q) !== -1;
   }
 
-  function drawAccounts(full) {
+  function drawAccounts(full, mode) {
     var el = document.getElementById('accOut');
     if (!el) return;
+    if (mode === undefined) mode = acc.mode || '';
+    acc.mode = mode;
     var q = (acc.q || '').toLowerCase();
     var rows = q ? full.rows.filter(function (r) { return accMatches(r, q); }) : full.rows;
     var d = { from: full.from, to: full.to, rows: rows, total: 0, paidTotal: 0 };
@@ -1379,7 +1471,8 @@
       (d.rows.length ? groups.map(function (gp) {
         return '<div class="card list">' + (gp.label ? '<div class="stat"><b>' + esc(gp.label) + '</b><b>' + inr(gp.total) + '</b></div>' : '') +
           gp.rows.map(accRow).join('') + '</div>';
-      }).join('') : '<div class="card empty">Nothing in this period</div>');
+      }).join('') : '<div class="card empty"><div class="empty-ic">🗂</div>Nothing in this period</div>') +
+      (full.fetchedAt ? freshNote(full.fetchedAt, mode === 'stale', mode === 'offline') : '');
     document.getElementById('accCsv').onclick = function () { exportCsv(d, groups); };
     document.getElementById('accPrint').onclick = function () { printAccounts(d, groups); };
     document.getElementById('accPics').onclick = function () {
@@ -1567,7 +1660,7 @@
   var usersCache = null;
   function viewAdminUsers(editId) {
     var load = usersCache && editId !== undefined ? Promise.resolve(usersCache) : OM.api.call('listUsers', {});
-    $app.innerHTML = header('Users', { back: editId !== undefined ? '#/admin/users' : '#/more', sub: false }) + '<div class="empty">Loading…</div>';
+    $app.innerHTML = header('Users', { back: editId !== undefined ? '#/admin/users' : '#/more', sub: false }) + skeleton(4);
     load.then(function (users) {
       usersCache = users;
       if (editId !== undefined) return drawUserForm(users.filter(function (u) { return u.id === editId; })[0]);
@@ -1710,6 +1803,7 @@
 
   // ───────────── router ─────────────
 
+  var lastRoute = '';
   function render() {
     var parts = location.hash.replace(/^#\//, '').split('/');
     var r = parts[0] || 'home';
@@ -1718,7 +1812,7 @@
       if (r === 'login') { location.hash = '#/home'; r = 'home'; }
       document.getElementById('tabs').hidden = false;
       document.querySelectorAll('.tabs a').forEach(function (a) { a.classList.toggle('on', a.dataset.tab === r); });
-      window.scrollTo(0, 0);
+      if (location.hash !== lastRoute) { lastRoute = location.hash; window.scrollTo(0, 0); }   // a redraw keeps the scroll place
       if (r === 'new' && FORMS[parts[1]]) return viewForm(parts[1]);
       if (r === 'uploads') return viewUploads();
       if (r === 'history') return viewHistory();
@@ -1764,7 +1858,7 @@
       return refreshCounts();
     }).then(function () {
       render();
-      OM.db.get('kv', 'token').then(function (t) { if (t) { refreshBoot().then(function () { rerenderIfLive(); }); kickSync(false); } });
+      OM.db.get('kv', 'token').then(function (t) { if (t) { refreshBoot().then(function (changed) { if (changed) rerenderIfLive(); }); kickSync(false); } });
       OM.sync.prune();
     }).catch(function (e) {
       $app.innerHTML = '<div class="card banner bad">This browser blocked offline storage (' + esc(e.message) + '). Open the link in Chrome or Safari, not in private mode.</div>';
@@ -1773,7 +1867,10 @@
     if ('serviceWorker' in navigator) {
       navigator.serviceWorker.register('sw.js').catch(function (e) { console.warn('SW failed', e); });
       navigator.serviceWorker.addEventListener('message', function (e) {
-        if (e.data && e.data.type === 'synced') refreshCounts().then(rerenderIfLive);
+        if (e.data && e.data.type === 'synced') {
+          if (e.data.summary && e.data.summary.sent) markDirty();
+          refreshCounts().then(rerenderIfLive);
+        }
       });
       navigator.serviceWorker.ready.then(function (reg) {
         if (reg.periodicSync) reg.periodicSync.register('om-outbox', { minInterval: 15 * 60000 }).catch(function () {});
