@@ -362,7 +362,7 @@ ok('banking due = opening + cash collected − deposits − cash used to refill 
   g.post({ action: 'buildImprestSheet', token: A(), data: { outletId: o.id, month } });
   const rows = g.__state.books.BOOK1.getSheetByName('BNK ' + month).rows;
   const bt = rows.filter((x) => x[0] === 'TOTAL')[1];
-  assert.deepStrictEqual(bt.slice(0, 5), ['TOTAL', 3000, 1000, 1500, 3500]);
+  assert.deepStrictEqual(bt.slice(0, 6), ['TOTAL', 3000, 0, 1000, 1500, 3500]);
 });
 
 ok('same entry sent twice is saved once, even if the sheet read lags behind', () => {
@@ -486,9 +486,10 @@ ok('due bill paid later: payment details kept; paid in imprest cash comes out of
   assert.strictEqual(g.post({ action: 'editRecord', token: A(), data: { kind: 'dueBill', id: b2, reason: 'x', changes: { Pay_Mode: 'UPI' } } }).code, 'VALIDATION');
 });
 
-ok('banking sheet: platform sales on daily cash, payouts, pending per platform', () => {
+ok('banking sheet: platform sales per day, each cafe with its own platform list', () => {
   const boot = g.post({ action: 'bootstrap', token: A() }).data;
   assert.deepStrictEqual(boot.lists.PLATFORM.map((l) => l.value), ['Card', 'UPI', 'Swiggy', 'Zomato']);
+  assert.strictEqual(g.post({ action: 'submitPayout', token: A(), data: {} }).code, 'BAD_REQUEST', 'payout action is gone');
   const sv = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Platform Test', code: 'PLT', area: 'Indore', openingImprest: 0, openingBankingDue: 0 } });
   const o = sv.data.outlets.find((x) => x.code === 'PLT');
   const month = today.slice(0, 7), prev = g.prevMonth_(month);
@@ -497,30 +498,60 @@ ok('banking sheet: platform sales on daily cash, payouts, pending per platform',
   assert(dc('platplat-2', today, 3000, { Card: '1500', Swiggy: 2500, Zomato: 0 }).ok);
   assert.strictEqual(dc('platplat-3', yesterday, 10, { Card: -5 }).code, 'VALIDATION');
   assert.strictEqual(g.readAll_('Daily_Cash').find((r) => r.Client_ID === 'platplat-2').Platform_Sales, '{"Card":1500,"Swiggy":2500}');
-  const po = (cid, date, platform, amount) => g.post({ action: 'submitPayout', token: A(), data: { clientId: cid, outletId: o.id, date, platform, amount, refNo: 'UTR-' + cid.slice(-1) } });
-  assert(po('paypaypa-1', prev + '-25', 'Swiggy', 1800).ok);
-  const p2 = po('paypaypa-2', today, 'Card', 1450);
-  assert(p2.ok && /^PAY-PLT-\d{6}-001$/.test(p2.data.id), JSON.stringify(p2));
-  assert.strictEqual(po('paypaypa-3', today, '', 5).code, 'VALIDATION');
-  const B = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data.banking;
-  const by = {}; B.platforms.forEach((p) => { by[p.name] = [p.opening, p.sales, p.received, p.pending]; });
-  assert.deepStrictEqual(by.Swiggy, [200, 2500, 0, 2700]);
-  assert.deepStrictEqual(by.Card, [0, 1500, 1450, 50]);
-  assert.deepStrictEqual(B.platformNames, ['Card', 'Swiggy'], 'list order');
-  assert.strictEqual(B.totalSales, 7000); assert.strictEqual(B.platformPending, 2750);
-  assert.strictEqual(B.days.find((x) => x.date === today).payouts.Card, 1450);
-  // Correct the platform sales, cancel the payout.
+  let B = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data.banking;
+  // No list of its own yet: the common list, in list order, even platforms with no sales.
+  assert.deepStrictEqual(B.platformNames, ['Card', 'UPI', 'Swiggy', 'Zomato']);
+  assert.deepStrictEqual(B.platforms.map((p) => p.sales), [1500, 0, 2500, 0]);
+  assert.strictEqual(B.totalSales, 7000); assert.strictEqual(B.platformSales, 4000);
+  assert.strictEqual(B.days.find((x) => x.date === today).sales.Swiggy, 2500);
+  // The cafe gets its own list: only those, plus any old name that still has sales this month.
+  ['Swiggy', 'Paytm', 'Fudr'].forEach((v) => assert(g.post({ action: 'addListValue', token: A(), data: { type: 'PLATFORM', value: v, outletId: o.id } }).ok));
+  B = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data.banking;
+  assert.deepStrictEqual(B.platformNames, ['Swiggy', 'Paytm', 'Fudr', 'Card']);
+  const other = g.post({ action: 'imprest', token: A(), data: { outletId: g.readAll_('Outlets').find((x) => x.Outlet_Code === 'BNK').Outlet_ID, month } }).data.banking;
+  assert.deepStrictEqual(other.platformNames, ['Card', 'UPI', 'Swiggy', 'Zomato'], 'other cafes keep the common list');
   const dcid = g.readAll_('Daily_Cash').find((r) => r.Client_ID === 'platplat-2').Entry_ID;
   assert(g.post({ action: 'editRecord', token: A(), data: { kind: 'dailyCash', id: dcid, reason: 'card typo', changes: { Platform_Sales: { Card: 1600, Swiggy: 2500 } } } }).ok);
-  assert(g.post({ action: 'cancelRecord', token: A(), data: { kind: 'payout', id: p2.data.id, reason: 'wrong outlet' } }).ok);
-  const B2 = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data.banking;
-  assert.deepStrictEqual(B2.platforms.find((p) => p.name === 'Card').pending, 1600);
   g.post({ action: 'buildImprestSheet', token: A(), data: { outletId: o.id, month } });
   const rows = g.__state.books.BOOK1.getSheetByName('PLT ' + month).rows;
   const head = rows.find((x) => x[0] === 'BANKING SHEET (date wise)');
-  assert.deepStrictEqual(head.slice(5, 10), ['Card sales', 'Swiggy sales', 'Total sales', 'Card paid to bank', 'Swiggy paid to bank']);
-  assert(rows.some((x) => x[0] === 'Swiggy' && x[4] === 2700));
-  assert(g.post({ action: 'history', token: A(), data: { outletId: o.id } }).data.payouts.every((p) => p.Payout_ID !== p2.data.id), 'cancelled payout hidden');
+  assert.deepStrictEqual(head.slice(1, 11), ['Cash collected', 'Expenses (cash)', 'Deposited in bank', 'Used for imprest', 'Cash banking due',
+    'Swiggy sales', 'Paytm sales', 'Fudr sales', 'Card sales', 'Total sales']);
+  const tot = rows.filter((x) => x[0] === 'TOTAL').pop();
+  assert.deepStrictEqual(tot.slice(6, 11), [2500, 0, 0, 1600, 7100]);
+  assert(!rows.some((x) => /PAYOUT|PLATFORMS/.test(String(x[0]))), 'no payout blocks');
+});
+
+ok('expenses paid from sales cash: cafe setting, daily cash amount lowers banking due', () => {
+  const sv = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Cash Cafe', code: 'CSH', area: 'Indore', openingImprest: 0, openingBankingDue: 500, expenseFrom: 'SALES_CASH' } });
+  assert(sv.ok, JSON.stringify(sv));
+  const o = sv.data.outlets.find((x) => x.code === 'CSH');
+  assert.strictEqual(o.expenseFrom, 'SALES_CASH');
+  assert.strictEqual(sv.data.outlets.find((x) => x.code === 'BNK').expenseFrom, 'IMPREST', 'empty means imprest');
+  assert.strictEqual(g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Cash Cafe', code: 'CSH', expenseFrom: 'BANK' } }).code, 'VALIDATION');
+  const boot = g.post({ action: 'bootstrap', token: A() }).data;
+  assert(boot.lists.PAYMENT_MODE.some((l) => l.value === 'Sales cash'));
+  const month = today.slice(0, 7), prev = g.prevMonth_(month);
+  const dc = (cid, date, cash, ex, dep) => g.post({ action: 'submitDailyCash', token: A(), data: { clientId: cid, outletId: o.id, date, cashAdded: cash, cashExpenses: ex, deposit: dep } });
+  assert(dc('cashcash-1', prev + '-05', 4000, 600, 3000).ok);    // last month: +400 due
+  assert(dc('cashcash-2', today, 5000, 500, 2000).ok);
+  assert.strictEqual(dc('cashcash-3', yesterday, 10, -1, 0).code, 'VALIDATION');
+  // A bill paid from sales cash is listed but never touches the imprest (the typed amount is what counts for banking).
+  assert(g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'cashvch-1', outletId: o.id, date: today, vendor: 'Ice Man', amount: 500, paymentMode: 'Sales cash', photos: { voucher: { data: tinyJpeg, mime: 'image/jpeg' } } } }).ok);
+  const L = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data;
+  assert.strictEqual(L.expenseFrom, 'SALES_CASH');
+  assert.strictEqual(L.spent, 0); assert.strictEqual(L.otherPaid, 500);
+  const B = L.banking;
+  assert.deepStrictEqual([B.opening, B.collected, B.expenses, B.deposited, B.closing], [900, 5000, 500, 2000, 3400]);
+  const id = g.readAll_('Daily_Cash').find((r) => r.Client_ID === 'cashcash-2').Entry_ID;
+  assert(g.post({ action: 'editRecord', token: A(), data: { kind: 'dailyCash', id, reason: 'one more bill', changes: { Cash_Expenses: 700 } } }).ok);
+  assert.strictEqual(g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data.banking.closing, 3200);
+  g.post({ action: 'buildImprestSheet', token: A(), data: { outletId: o.id, month } });
+  const rows = g.__state.books.BOOK1.getSheetByName('CSH ' + month).rows;
+  assert(/^BANKING REGISTER/.test(rows[0][0]), rows[0][0]);
+  assert(!rows.some((x) => x[0] === 'Closing imprest balance'), 'no imprest block');
+  const tot = rows.filter((x) => x[0] === 'TOTAL').pop();
+  assert.deepStrictEqual(tot.slice(0, 6), ['TOTAL', 5000, 700, 2000, 0, 3200]);
 });
 
 console.log('\n' + pass + ' backend checks passed');

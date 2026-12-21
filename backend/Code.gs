@@ -35,7 +35,8 @@ var REPORT_HOUR = 10;                                       // reports go out ar
 var FIRST_RUN_OUTLETS = [];
 
 var SCHEMA = {
-  Outlets:    ['Outlet_ID', 'Outlet_Code', 'Outlet_Name', 'Area', 'Opening_Imprest', 'Active', 'Created_At', 'Opening_Banking_Due'],
+  Outlets:    ['Outlet_ID', 'Outlet_Code', 'Outlet_Name', 'Area', 'Opening_Imprest', 'Active', 'Created_At', 'Opening_Banking_Due',
+               'Expense_From'],
   Users:      ['User_ID', 'Name', 'Username', 'Pass_Hash', 'Salt', 'Role', 'Outlet_IDs', 'Active', 'Created_At', 'Last_Login',
                'Email', 'Report_Frequency', 'Last_Report_Sent'],
   Lists:      ['Type', 'Value', 'Outlet_ID', 'Active'],
@@ -47,11 +48,8 @@ var SCHEMA = {
                'Status', 'Paid_On', 'Paid_By', 'Pay_Mode', 'Pay_Ref', 'Cancelled'],
   Daily_Cash: ['Entry_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Cash_Added_For_Banking',
                'Cash_Collected', 'Deposit', 'Remarks', 'Submitted_By', 'Created_On_Device', 'Synced_At',
-               'Deposit_Slip_URL', 'Platform_Sales', 'Cancelled'],
+               'Deposit_Slip_URL', 'Platform_Sales', 'Cancelled', 'Cash_Expenses'],
   Imprest_Reimbursements: ['Reimb_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Amount_INR', 'Mode',
-               'Ref_No', 'Note', 'Proof_URL', 'Submitted_By', 'Created_On_Device', 'Synced_At', 'Cancelled'],
-  // Money a platform (card machine, UPI, Swiggy, Zomato…) actually paid into the bank.
-  Platform_Payouts: ['Payout_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Platform', 'Amount_INR',
                'Ref_No', 'Note', 'Proof_URL', 'Submitted_By', 'Created_On_Device', 'Synced_At', 'Cancelled'],
   Settings:   ['Key', 'Value'],
   Logs:       ['Timestamp', 'Level', 'Action', 'User', 'Message', 'Details']
@@ -61,18 +59,19 @@ var SCHEMA = {
 var TEXT_COLUMNS = ['Outlet_ID', 'Outlet_Code', 'User_ID', 'Username', 'Outlet_IDs', 'Value', 'Voucher_ID',
   'Client_ID', 'Date', 'Bill_Ref_No', 'Bill_ID', 'Bill_No', 'Entry_ID', 'Reimb_ID', 'Ref_No', 'Booklet_No', 'Key', 'Created_On_Device',
   'Synced_At', 'Paid_On', 'Created_At', 'Last_Login', 'Timestamp', 'Last_Report_Sent',
-  'Payout_ID', 'Pay_Ref', 'Platform_Sales', 'Cancelled'];
+  'Pay_Ref', 'Platform_Sales', 'Cancelled', 'Expense_From'];
 
 var DEFAULT_LISTS = {
   CATEGORY: ['Raw Material', 'Milk', 'Ice', 'Bakery Purchase', 'Water', 'Cleaning', 'Maintenance',
              'Transport', 'Staff Advance', 'Misc.'],
-  PAYMENT_MODE: ['Imprest Cash', 'UPI'],
-  // Sales that do not come in as cash: entered on daily cash, paid into the bank later by the platform.
+  PAYMENT_MODE: ['Imprest Cash', 'UPI', 'Sales cash'],
+  // Sales that do not come in as cash, entered on daily cash. This is the common list; a cafe can
+  // have its own list instead (Lists rows with its Outlet_ID), see platformsFor_.
   PLATFORM: ['Card', 'UPI', 'Swiggy', 'Zomato']
 };
 
 /** Entry types that can be cancelled. A cancelled row stays in the sheet but counts nowhere. */
-var RECORD_SHEETS = ['Vouchers', 'Due_Bills', 'Daily_Cash', 'Imprest_Reimbursements', 'Platform_Payouts'];
+var RECORD_SHEETS = ['Vouchers', 'Due_Bills', 'Daily_Cash', 'Imprest_Reimbursements'];
 
 /** Ways head office can top up (reimburse) an outlet's imprest. */
 var CAFE_CASH_MODE = 'From cafe cash';
@@ -80,6 +79,15 @@ var REIMBURSE_MODES = [CAFE_CASH_MODE, 'Cash', 'Bank transfer', 'UPI', 'Cheque']
 
 /** A voucher with one of these payment modes is paid out of the imprest (reduces the balance). */
 var IMPREST_PAYMENT_MODES = ['', 'Imprest Cash'];
+
+/**
+ * How a cafe pays its small expenses (Outlets.Expense_From):
+ *   IMPREST     a fixed petty-cash float, refilled by head office (the default)
+ *   SALES_CASH  straight out of the day's sales cash: typed on daily cash as Cash_Expenses,
+ *               which lowers the cash banking due. Bills there default to the "Sales cash" mode.
+ */
+var EXPENSE_FROM = ['IMPREST', 'SALES_CASH'];
+function expenseFrom_(o) { return String(o.Expense_From || '') === 'SALES_CASH' ? 'SALES_CASH' : 'IMPREST'; }
 
 // ───────────────────────── errors ─────────────────────────
 
@@ -143,7 +151,6 @@ var ACTIONS = {
   submitDueBill:    { fn: submitDueBill_ },
   submitDailyCash:  { fn: submitDailyCash_ },
   submitReimbursement: { fn: submitReimbursement_ },
-  submitPayout:     { fn: submitPayout_ },
   attachPhoto:      { fn: attachPhoto_ },
   getRecord:        { fn: getRecord_, roles: ['ADMIN', 'MANAGER'] },
   editRecord:       { fn: editRecord_, roles: ['ADMIN', 'MANAGER'] },
@@ -447,7 +454,8 @@ function bootstrap_(d, user) {
     .map(function (o) {
       return { id: String(o.Outlet_ID), code: String(o.Outlet_Code), name: String(o.Outlet_Name),
                area: String(o.Area), openingImprest: Number(o.Opening_Imprest) || 0,
-               openingBankingDue: Number(o.Opening_Banking_Due) || 0, active: isTrue_(o.Active) };
+               openingBankingDue: Number(o.Opening_Banking_Due) || 0, active: isTrue_(o.Active),
+               expenseFrom: expenseFrom_(o) };
     });
   var lists = { VENDOR: [], CATEGORY: [], PAYMENT_MODE: [], PLATFORM: [] };
   readAll_('Lists').forEach(function (l) {
@@ -551,7 +559,8 @@ function submitDailyCash_(d, user) {
       Date: date, Cash_Added_For_Banking: added,
       Cash_Collected: d.cashCollected === undefined || d.cashCollected === '' ? added : requireNumber_(d.cashCollected, 'Cash collected'),
       Deposit: requireNumber_(d.deposit, 'Deposit'), Remarks: clean_(d.remarks),
-      Platform_Sales: platformSales_(d.platforms)
+      Platform_Sales: platformSales_(d.platforms),
+      Cash_Expenses: requireNumber_(d.cashExpenses, 'Expenses paid from sales cash')
     };
   }, { slip: 'Deposit_Slip_URL' });
 }
@@ -581,17 +590,6 @@ function platformSales_(v) {
 function parsePlatforms_(s) {
   if (!s) return {};
   try { var o = JSON.parse(String(s)); return o && typeof o === 'object' ? o : {}; } catch (e) { return {}; }
-}
-
-function submitPayout_(d, user) {
-  return saveRecord_('Platform_Payouts', 'PAY', d, user, function () {
-    var platform = clean_(d.platform).slice(0, 40);
-    if (!platform) fail_('VALIDATION', 'Pick the platform that paid.');
-    return {
-      Date: requireDate_(d.date), Platform: platform, Amount_INR: requireAmount_(d.amount),
-      Ref_No: clean_(d.refNo), Note: clean_(d.note)
-    };
-  }, { proof: 'Proof_URL' });
 }
 
 function submitReimbursement_(d, user) {
@@ -738,8 +736,7 @@ var ATTACH_SLOTS = {
   voucher:   { sheet: 'Vouchers', idCol: 'Voucher_ID', prefix: 'VCH', kinds: { voucher: 'Voucher_Photo_URL', bill: 'Bill_Photo_URL' } },
   dueBill:   { sheet: 'Due_Bills', idCol: 'Bill_ID', prefix: 'DUE', kinds: { bill: 'Bill_Photo_URL' } },
   dailyCash: { sheet: 'Daily_Cash', idCol: 'Entry_ID', prefix: 'DC', kinds: { slip: 'Deposit_Slip_URL' } },
-  reimburse: { sheet: 'Imprest_Reimbursements', idCol: 'Reimb_ID', prefix: 'RMB', kinds: { proof: 'Proof_URL' } },
-  payout:    { sheet: 'Platform_Payouts', idCol: 'Payout_ID', prefix: 'PAY', kinds: { proof: 'Proof_URL' } }
+  reimburse: { sheet: 'Imprest_Reimbursements', idCol: 'Reimb_ID', prefix: 'RMB', kinds: { proof: 'Proof_URL' } }
 };
 
 function findById_(sheetName, idCol, id) {
@@ -969,9 +966,9 @@ var EDIT_FIELDS = {
                Bill_Ref_No: 'opt', Payment_Mode: 'text', Booklet_No: 'opt' },
   dueBill:   { Date: 'date', Vendor_Name: 'text', Amount_INR: 'amount', Bill_No: 'opt', Note: 'opt', Status: 'status',
                Paid_On: 'optdate', Pay_Mode: 'opt', Pay_Ref: 'opt' },
-  dailyCash: { Date: 'date', Cash_Added_For_Banking: 'money', Deposit: 'money', Platform_Sales: 'platforms', Remarks: 'opt' },
-  reimburse: { Date: 'date', Amount_INR: 'amount', Mode: 'text', Ref_No: 'opt', Note: 'opt' },
-  payout:    { Date: 'date', Platform: 'text', Amount_INR: 'amount', Ref_No: 'opt', Note: 'opt' }
+  dailyCash: { Date: 'date', Cash_Added_For_Banking: 'money', Cash_Expenses: 'money', Deposit: 'money',
+               Platform_Sales: 'platforms', Remarks: 'opt' },
+  reimburse: { Date: 'date', Amount_INR: 'amount', Mode: 'text', Ref_No: 'opt', Note: 'opt' }
 };
 
 function editTarget_(d, user) {
@@ -1082,7 +1079,7 @@ function history_(d, user) {
   var dueAll = liveAll_('Due_Bills').filter(function (r) {
     return String(r.Outlet_ID) === String(d.outletId) && (r.Status === 'DUE' || String(r.Date) >= since);
   }).map(publicRecord_).reverse();
-  return { since: since, vouchers: pick('Vouchers'), dueBills: dueAll, dailyCash: pick('Daily_Cash'), payouts: pick('Platform_Payouts') };
+  return { since: since, vouchers: pick('Vouchers'), dueBills: dueAll, dailyCash: pick('Daily_Cash') };
 }
 
 function requireOutletForRead_(user, outletId) {
@@ -1170,6 +1167,10 @@ function saveOutlet_(d, user) {
     var fields = { Outlet_Code: code, Outlet_Name: name, Area: clean_(d.area),
                    Opening_Imprest: Number(d.openingImprest) || 0, Active: d.active === false ? 'FALSE' : 'TRUE' };
     if (d.openingBankingDue !== undefined) fields.Opening_Banking_Due = Number(d.openingBankingDue) || 0;
+    if (d.expenseFrom !== undefined) {
+      if (EXPENSE_FROM.indexOf(String(d.expenseFrom)) === -1) fail_('VALIDATION', 'Pick how this cafe pays expenses.');
+      fields.Expense_From = String(d.expenseFrom);
+    }
     if (d.id) {
       var cur = all.filter(function (o) { return String(o.Outlet_ID) === String(d.id); })[0];
       if (!cur) fail_('VALIDATION', 'Outlet not found.');
@@ -1397,23 +1398,32 @@ function imprestLedger_(outlet, month, data) {
     toReimburse: round2_((Number(outlet.Opening_Imprest) || 0) - bal),
     opening: round2_(opening), received: round2_(received), spent: round2_(spent),
     otherPaid: round2_(otherPaid), closing: round2_(bal), lines: lines, byCategory: byCategory,
+    expenseFrom: expenseFrom_(outlet),
     banking: bankingLedger_(outlet, month, data)
   };
 }
 
 function imprestData_() {
   return { vouchers: liveAll_('Vouchers'), reimb: liveAll_('Imprest_Reimbursements'), daily: liveAll_('Daily_Cash'),
-           dues: liveAll_('Due_Bills'), payouts: liveAll_('Platform_Payouts'),
-           platformList: readAll_('Lists').filter(function (l) { return l.Type === 'PLATFORM' && isTrue_(l.Active); })
-             .map(function (l) { return String(l.Value); }) };
+           dues: liveAll_('Due_Bills'),
+           platformRows: readAll_('Lists').filter(function (l) { return l.Type === 'PLATFORM' && isTrue_(l.Active); }) };
+}
+
+/**
+ * Platforms one cafe sells through: its own list when the admin has set one (Lists rows with
+ * its Outlet_ID), otherwise the common list. The app does the same in platformsFor().
+ */
+function platformsFor_(rows, outletId) {
+  var mine = rows.filter(function (l) { return String(l.Outlet_ID || '') === String(outletId); });
+  var use = mine.length ? mine : rows.filter(function (l) { return !String(l.Outlet_ID || ''); });
+  return use.map(function (l) { return String(l.Value); }).filter(function (v, i, a) { return a.indexOf(v) === i; });
 }
 
 /**
  * Banking sheet for one outlet and month.
- *   Cash:      banking due = opening due + cash collected − deposited in bank − cash given to refill the imprest
- *   Platforms: for each platform (Card, UPI, Swiggy, Zomato…)
- *              pending = sales before the month − payouts before it  (opening)
- *                        + sales in the month − paid into the bank in the month
+ *   Cash:      banking due = opening due + cash collected − expenses paid from sales cash
+ *                            − deposited in bank − cash given to refill the imprest
+ *   Platforms: sales per platform (the cafe's own list, see platformsFor_), per day and for the month.
  *   Total sales of a day = cash collected + every platform's sales.
  */
 function bankingLedger_(outlet, month, data) {
@@ -1421,19 +1431,16 @@ function bankingLedger_(outlet, month, data) {
   var start = month + '-01', end = nextMonth_(month) + '-01';
   var opening = Number(outlet.Opening_Banking_Due) || 0;
   var days = {}, plat = {};
-  function day(date) { return days[date] = days[date] || { date: date, collected: 0, deposit: 0, toImprest: 0, sales: {}, payouts: {} }; }
-  function P(name) { return plat[name] = plat[name] || { name: name, opening: 0, sales: 0, received: 0 }; }
+  function day(date) { return days[date] = days[date] || { date: date, collected: 0, expenses: 0, deposit: 0, toImprest: 0, sales: {} }; }
+  function P(name) { return plat[name] = plat[name] || { name: name, sales: 0 }; }
   (data.daily || []).forEach(function (r) {
     if (String(r.Outlet_ID) !== id) return;
     var date = String(r.Date), c = Number(r.Cash_Added_For_Banking) || 0, dep = Number(r.Deposit) || 0;
+    var ex = Number(r.Cash_Expenses) || 0;
     var ps = parsePlatforms_(r.Platform_Sales);
-    if (date >= end) { Object.keys(ps).forEach(P); return; }
-    if (date < start) {
-      opening += c - dep;
-      Object.keys(ps).forEach(function (k) { P(k).opening += Number(ps[k]) || 0; });
-      return;
-    }
-    var x = day(date); x.collected += c; x.deposit += dep;
+    if (date >= end) return;
+    if (date < start) { opening += c - ex - dep; return; }
+    var x = day(date); x.collected += c; x.expenses += ex; x.deposit += dep;
     Object.keys(ps).forEach(function (k) { var n = Number(ps[k]) || 0; x.sales[k] = (x.sales[k] || 0) + n; P(k).sales += n; });
   });
   data.reimb.forEach(function (r) {
@@ -1443,45 +1450,26 @@ function bankingLedger_(outlet, month, data) {
     if (date >= end) return;
     day(date).toImprest += amt;
   });
-  var payoutLines = [];
-  (data.payouts || []).forEach(function (r) {
-    if (String(r.Outlet_ID) !== id) return;
-    var date = String(r.Date), amt = Number(r.Amount_INR) || 0, name = String(r.Platform);
-    if (date >= end) { P(name); return; }
-    if (date < start) { P(name).opening -= amt; return; }
-    var x = day(date); x.payouts[name] = (x.payouts[name] || 0) + amt; P(name).received += amt;
-    payoutLines.push({ date: date, ref: String(r.Payout_ID), platform: name, amount: round2_(amt), refNo: String(r.Ref_No || ''),
-                       note: String(r.Note || ''), url: String(r.Proof_URL || '') });
-  });
-  // Platforms in the admin list come first, in list order; any other name used on an entry after them.
-  var listed = (data.platformList || []).slice();
-  var names = listed.filter(function (n) { return plat[n]; })
-    .concat(Object.keys(plat).filter(function (n) { return listed.indexOf(n) === -1; }).sort());
-  var due = opening, collected = 0, deposited = 0, toImprest = 0, totalSales = 0;
+  // The cafe's platforms first, in list order (shown even with no sales yet); any other name
+  // that has sales this month (e.g. a platform removed later) after them.
+  var listed = platformsFor_(data.platformRows || [], id);
+  var names = listed.concat(Object.keys(plat).filter(function (n) { return listed.indexOf(n) === -1; }).sort());
+  var due = opening, collected = 0, expenses = 0, deposited = 0, toImprest = 0, totalSales = 0;
   var list = Object.keys(days).sort().map(function (k) {
     var x = days[k];
-    due += x.collected - x.deposit - x.toImprest;
-    collected += x.collected; deposited += x.deposit; toImprest += x.toImprest;
-    var s = x.collected, sales = {}, payouts = {};
+    due += x.collected - x.expenses - x.deposit - x.toImprest;
+    collected += x.collected; expenses += x.expenses; deposited += x.deposit; toImprest += x.toImprest;
+    var s = x.collected, sales = {};
     Object.keys(x.sales).forEach(function (n) { s += x.sales[n]; sales[n] = round2_(x.sales[n]); });
-    Object.keys(x.payouts).forEach(function (n) { payouts[n] = round2_(x.payouts[n]); });
     totalSales += s;
-    return { date: x.date, collected: round2_(x.collected), deposit: round2_(x.deposit), toImprest: round2_(x.toImprest), due: round2_(due),
-             sales: sales, payouts: payouts, totalSales: round2_(s) };
+    return { date: x.date, collected: round2_(x.collected), expenses: round2_(x.expenses), deposit: round2_(x.deposit),
+             toImprest: round2_(x.toImprest), due: round2_(due), sales: sales, totalSales: round2_(s) };
   });
-  var platforms = names.map(function (n) {
-    var p = plat[n];
-    return { name: n, opening: round2_(p.opening), sales: round2_(p.sales), received: round2_(p.received),
-             pending: round2_(p.opening + p.sales - p.received) };
-  });
-  var platformPending = platforms.reduce(function (s, p) { return s + p.pending; }, 0);
-  payoutLines.sort(function (a, b) { return a.date !== b.date ? (a.date < b.date ? -1 : 1) : (a.ref < b.ref ? -1 : 1); });
-  return { opening: round2_(opening), collected: round2_(collected), deposited: round2_(deposited),
+  var platforms = names.map(function (n) { return { name: n, sales: round2_(plat[n] ? plat[n].sales : 0) }; });
+  return { opening: round2_(opening), collected: round2_(collected), expenses: round2_(expenses), deposited: round2_(deposited),
            toImprest: round2_(toImprest), closing: round2_(due), days: list,
-           platforms: platforms, platformNames: names, payouts: payoutLines,
-           platformSales: round2_(totalSales - collected), totalSales: round2_(totalSales),
-           platformReceived: round2_(payoutLines.reduce(function (s, p) { return s + p.amount; }, 0)),
-           platformPending: round2_(platformPending) };
+           platforms: platforms, platformNames: names,
+           platformSales: round2_(totalSales - collected), totalSales: round2_(totalSales) };
 }
 
 /** App: one outlet's imprest for a month. */
@@ -1521,18 +1509,22 @@ function writeImprestSheet_(book, L, company) {
   var head = ['Date', 'Voucher / Booklet no.', 'Vendor / Received', 'Description', 'Paid by',
               'Imprest received', 'Expense from imprest', 'Imprest balance']
     .concat(cats.map(function (c) { return c.toUpperCase(); })).concat(['Photo / proof']);
+  var imprestOn = L.expenseFrom !== 'SALES_CASH';     // sales-cash cafes get only the banking sheet
+  if (!imprestOn) head = ['Date', 'Ref', 'Party', 'Description', 'Paid by', '', '', ''];
   var PN0 = (L.banking.platformNames || []).length;
-  var W = Math.max(head.length, 6 + 2 * PN0, 7);     // the banking sheet below can be wider than the register
+  var W = Math.max(head.length, 7 + PN0);            // the banking sheet below can be wider than the register
   var NUM_FROM = 6;                                   // first money column (1-based)
   function pad(a) { while (a.length < W) a.push(''); return a.slice(0, W); }
 
   var rows = [];
-  rows.push(pad([(company ? company.toUpperCase() + ' — ' : '') + 'PETTY EXPENSE, IMPREST & BANKING REGISTER']));
+  rows.push(pad([(company ? company.toUpperCase() + ' — ' : '') + (imprestOn ? 'PETTY EXPENSE, IMPREST & BANKING REGISTER' : 'BANKING REGISTER (expenses paid from sales cash)')]));
   rows.push(pad(['Branch', L.outletName, '', 'Area', L.area, '', 'Month', L.monthLabel]));
+  var bankHead, bankTotal, totalRow = 0, firstData = 0;
+  if (imprestOn) {
   rows.push(pad(['Imprest amount (fixed)', '', '', '', '', '', '', L.imprestAmount]));
   rows.push(pad(['Opening imprest balance', '', '', '', '', '', '', L.opening]));
   rows.push(pad(head));
-  var firstData = rows.length + 1;
+  firstData = rows.length + 1;
   rows.push(pad(['', '', 'Opening balance', '', '', '', '', L.opening]));
   L.lines.forEach(function (l) {
     var r = [l.date, l.ref + (l.booklet ? ' / ' + l.booklet : ''), l.party, l.desc, l.kind === 'IN' ? '' : l.mode,
@@ -1541,7 +1533,7 @@ function writeImprestSheet_(book, L, company) {
     r.push(l.url);
     rows.push(pad(r));
   });
-  var totalRow = rows.length + 1;
+  totalRow = rows.length + 1;
   var tot = ['TOTAL', '', '', '', '', L.received, L.spent, L.closing];
   cats.forEach(function (c) { tot.push(L.byCategory[c]); });
   rows.push(pad(tot));
@@ -1550,36 +1542,22 @@ function writeImprestSheet_(book, L, company) {
   rows.push(pad(['To reimburse (imprest amount − closing balance)', '', '', '', '', '', '', L.toReimburse]));
   rows.push(pad(['Paid by other modes (UPI etc. — not from imprest)', '', '', '', '', '', '', L.otherPaid]));
   rows.push(pad([]));
-  // Banking: cafe sales cash collected, deposited, used for imprest, still due to the bank;
-  // then each platform's sales and what the platform paid into the bank.
+  }
+  // Banking: cafe sales cash collected, expenses paid from it, deposited, used for imprest,
+  // still due to the bank; then each platform's sales.
   var B = L.banking;
   var PN = B.platformNames || [];
-  var bankHead = rows.length + 1;
-  rows.push(pad(['BANKING SHEET (date wise)', 'Cash collected', 'Deposited in bank', 'Used for imprest', 'Cash banking due']
-    .concat(PN.map(function (n) { return n + ' sales'; })).concat(['Total sales'])
-    .concat(PN.map(function (n) { return n + ' paid to bank'; }))));
-  rows.push(pad(['Opening', '', '', '', B.opening]));
+  bankHead = rows.length + 1;
+  rows.push(pad(['BANKING SHEET (date wise)', 'Cash collected', 'Expenses (cash)', 'Deposited in bank', 'Used for imprest', 'Cash banking due']
+    .concat(PN.map(function (n) { return n + ' sales'; })).concat(['Total sales'])));
+  rows.push(pad(['Opening', '', '', '', '', B.opening]));
   B.days.forEach(function (x) {
-    rows.push(pad([x.date, x.collected || '', x.deposit || '', x.toImprest || '', x.due]
-      .concat(PN.map(function (n) { return x.sales[n] || ''; })).concat([x.totalSales || ''])
-      .concat(PN.map(function (n) { return x.payouts[n] || ''; }))));
+    rows.push(pad([x.date, x.collected || '', x.expenses || '', x.deposit || '', x.toImprest || '', x.due]
+      .concat(PN.map(function (n) { return x.sales[n] || ''; })).concat([x.totalSales || ''])));
   });
-  var bankTotal = rows.length + 1;
-  rows.push(pad(['TOTAL', B.collected, B.deposited, B.toImprest, B.closing]
-    .concat(B.platforms.map(function (p) { return p.sales; })).concat([B.totalSales])
-    .concat(B.platforms.map(function (p) { return p.received; }))));
-  rows.push(pad([]));
-  var platHead = rows.length + 1;
-  rows.push(pad(['PLATFORMS', 'Pending at start', 'Sales', 'Paid into bank', 'Pending now']));
-  B.platforms.forEach(function (p) { rows.push(pad([p.name, p.opening, p.sales, p.received, p.pending])); });
-  var platTotal = rows.length + 1;
-  rows.push(pad(['TOTAL', B.platforms.reduce(function (s, p) { return s + p.opening; }, 0), B.platformSales, B.platformReceived, B.platformPending]));
-  rows.push(pad([]));
-  var payHead = rows.length + 1;
-  rows.push(pad(['PLATFORM PAYOUTS', 'Payout no.', 'Platform', 'Ref / UTR', 'Amount', 'Note', 'Proof']));
-  B.payouts.forEach(function (p) { rows.push(pad([p.date, p.ref, p.platform, p.refNo, p.amount, p.note, p.url])); });
-  if (!B.payouts.length) rows.push(pad(['None this month']));
-  var payEnd = rows.length;
+  bankTotal = rows.length + 1;
+  rows.push(pad(['TOTAL', B.collected, B.expenses, B.deposited, B.toImprest, B.closing]
+    .concat(B.platforms.map(function (p) { return p.sales; })).concat([B.totalSales])));
   rows.push(pad([]));
   rows.push(pad(['Prepared by', '', '', 'Checked by', '', '', 'Approved by']));
   rows.push(pad(['Generated ' + nowStamp_() + ' by ' + APP_NAME]));
@@ -1587,24 +1565,21 @@ function writeImprestSheet_(book, L, company) {
   // Text first so Sheets never turns dates or "54460" into something else.
   sh.getRange(1, 1, rows.length, 2).setNumberFormat('@');
   sh.getRange(1, 1, rows.length, W).setValues(rows);
-  sh.getRange(firstData, NUM_FROM, totalRow - firstData + 1, W - NUM_FROM).setNumberFormat('#,##0.00');
-  sh.getRange(3, 8, 2, 1).setNumberFormat('#,##0.00');
-  sh.getRange(totalRow + 2, 8, 3, 1).setNumberFormat('#,##0.00');
   sh.getRange(1, 1).setFontWeight('bold').setFontSize(14);
-  sh.getRange(2, 1, 3, W).setFontWeight('bold');
-  sh.getRange(5, 1, 1, W).setFontWeight('bold').setBackground('#0f172a').setFontColor('#ffffff').setWrap(true);
-  sh.getRange(totalRow, 1, 1, W).setFontWeight('bold').setBackground('#fde68a');
-  sh.getRange(totalRow + 2, 1, 2, W).setFontWeight('bold');
-  var BW = 6 + 2 * PN.length;
+  sh.getRange(2, 1, imprestOn ? 3 : 1, W).setFontWeight('bold');
+  if (imprestOn) {
+    sh.getRange(firstData, NUM_FROM, totalRow - firstData + 1, W - NUM_FROM).setNumberFormat('#,##0.00');
+    sh.getRange(3, 8, 2, 1).setNumberFormat('#,##0.00');
+    sh.getRange(totalRow + 2, 8, 3, 1).setNumberFormat('#,##0.00');
+    sh.getRange(5, 1, 1, W).setFontWeight('bold').setBackground('#0f172a').setFontColor('#ffffff').setWrap(true);
+    sh.getRange(totalRow, 1, 1, W).setFontWeight('bold').setBackground('#fde68a');
+    sh.getRange(totalRow + 2, 1, 2, W).setFontWeight('bold');
+  }
+  var BW = 7 + PN.length;
   sh.getRange(bankHead + 1, 2, bankTotal - bankHead, BW - 1).setNumberFormat('#,##0.00');
   sh.getRange(bankHead, 1, 1, BW).setFontWeight('bold').setBackground('#0f172a').setFontColor('#ffffff').setWrap(true);
   sh.getRange(bankTotal, 1, 1, BW).setFontWeight('bold').setBackground('#bfdbfe');
-  sh.getRange(platHead + 1, 2, platTotal - platHead, 4).setNumberFormat('#,##0.00');
-  sh.getRange(platHead, 1, 1, 5).setFontWeight('bold').setBackground('#0f172a').setFontColor('#ffffff');
-  sh.getRange(platTotal, 1, 1, 5).setFontWeight('bold').setBackground('#bfdbfe');
-  sh.getRange(payHead, 1, 1, 7).setFontWeight('bold').setBackground('#0f172a').setFontColor('#ffffff');
-  if (payEnd > payHead) sh.getRange(payHead + 1, 5, payEnd - payHead, 1).setNumberFormat('#,##0.00');
-  sh.setFrozenRows(5);
+  sh.setFrozenRows(imprestOn ? 5 : bankHead);
   sh.setColumnWidths(1, 2, 110);
   sh.setColumnWidth(3, 170);
   sh.setColumnWidth(4, 200);

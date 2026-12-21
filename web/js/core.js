@@ -113,7 +113,7 @@
 
   // ───────────── outbox & sync ─────────────
 
-  var ACTION_FOR = { voucher: 'submitVoucher', dueBill: 'submitDueBill', dailyCash: 'submitDailyCash', reimburse: 'submitReimbursement', payout: 'submitPayout', attach: 'attachPhoto' };
+  var ACTION_FOR = { voucher: 'submitVoucher', dueBill: 'submitDueBill', dailyCash: 'submitDailyCash', reimburse: 'submitReimbursement', attach: 'attachPhoto' };
 
   function blobToBase64(blob) {
     if (typeof FileReader !== 'undefined') {

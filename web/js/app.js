@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.3.0';
+  var APP_VERSION = '1.4.0';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -211,7 +211,7 @@
     Bill_Ref_No: 'Bill ref no.', Payment_Mode: 'Paid by', Booklet_No: 'Booklet voucher no.', Bill_No: 'Bill no.', Note: 'Note',
     Status: 'Status', Cash_Added_For_Banking: 'Cash collected (₹)', Deposit: 'Deposited in bank (₹)', Remarks: 'Remarks',
     Mode: 'Received as', Ref_No: 'Ref / UTR no.', Paid_On: 'Paid on (date)', Pay_Mode: 'Paid by', Pay_Ref: 'Payment ref / voucher no.',
-    Platform: 'Platform', Platform_Sales: 'Sales by platform (₹)'
+    Platform_Sales: 'Sales by platform (₹)', Cash_Expenses: 'Expenses paid from sales cash (₹)'
   };
 
   /** "Card ₹1,500 · Swiggy ₹2,500" from the JSON kept in Platform_Sales. */
@@ -221,10 +221,24 @@
     return Object.keys(o).map(function (k) { return esc(k) + ' ' + inr(o[k]); }).join(' · ');
   }
 
-  /** One amount box per platform (admin list + any name already used on this entry). */
-  function platInputs(cur) {
+  /**
+   * Platforms one cafe sells through: its own list when the admin has set one, otherwise the
+   * common list. Same rule as platformsFor_ on the server.
+   */
+  function platformsFor(oid) {
+    var rows = ((state.boot && state.boot.lists.PLATFORM) || []).filter(function (l) { return l.active; });
+    var mine = rows.filter(function (l) { return l.outletId === oid; });
+    var use = mine.length ? mine : rows.filter(function (l) { return !l.outletId; });
+    return use.map(function (l) { return l.value; }).filter(function (v, i, a) { return a.indexOf(v) === i; });
+  }
+
+  /** A cafe that pays its expenses straight from sales cash (no imprest float). */
+  function salesCashCafe(o) { return !!o && o.expenseFrom === 'SALES_CASH'; }
+
+  /** One amount box per platform (the cafe's list + any name already used on this entry). */
+  function platInputs(cur, oid) {
     cur = cur || {};
-    var names = listFor('PLATFORM');
+    var names = platformsFor(oid || state.outletId);
     Object.keys(cur).forEach(function (n) { if (names.indexOf(n) === -1) names.push(n); });
     return names.map(function (n) {
       return '<div class="row" style="align-items:center;margin-bottom:6px"><div>' + esc(n) + '</div><div><input data-plat="' + esc(n) +
@@ -294,14 +308,13 @@
     if (k === 'Platform_Sales') {
       var cur = {};
       try { cur = v ? JSON.parse(v) : {}; } catch (e) { cur = {}; }
-      return '<label>' + esc(EDIT_LABEL[k]) + '</label><div id="ed_plat">' + (platInputs(cur) || '<p class="muted">No platforms in the list.</p>') + '</div>';
+      return '<label>' + esc(EDIT_LABEL[k]) + '</label><div id="ed_plat">' + (platInputs(cur, outletId) || '<p class="muted">No platforms in the list.</p>') + '</div>';
     }
     if (k === 'Date' || k === 'Paid_On') input = '<input id="' + id + '" type="date" max="' + today() + '" value="' + esc(v) + '">';
-    else if (/Amount|Cash_Added|Deposit/.test(k)) input = '<input id="' + id + '" type="number" inputmode="decimal" step="0.01" min="0" value="' + esc(v) + '">';
+    else if (/Amount|Cash_Added|Cash_Expenses|Deposit/.test(k)) input = '<input id="' + id + '" type="number" inputmode="decimal" step="0.01" min="0" value="' + esc(v) + '">';
     else if (k === 'Category') input = sel([''].concat(listFor('CATEGORY')));
     else if (k === 'Payment_Mode') input = sel(listFor('PAYMENT_MODE'));
     else if (k === 'Pay_Mode') input = sel([''].concat(payModes()));
-    else if (k === 'Platform') input = sel(listFor('PLATFORM'));
     else if (k === 'Status') input = sel([['DUE', 'Due (unpaid)'], ['PAID', 'Paid']]);
     else if (k === 'Mode') input = sel(state.boot.reimburseModes || ['From cafe cash', 'Cash', 'Bank transfer', 'UPI', 'Cheque']);
     else if (k === 'Vendor_Name') input = '<input id="' + id + '" list="ed_vendors" value="' + esc(v) + '"><datalist id="ed_vendors">' +
@@ -624,10 +637,10 @@
       $app.innerHTML = header('Hi, ' + state.boot.user.name, { outletPicker: true }) +
         '<div class="grid2">' +
         '<a class="big" href="#/new/bill"><span class="ic">🧾</span><b>Bill / voucher</b><span>Paid now or due (unpaid)</span></a>' +
-        '<a class="big" href="#/new/dailyCash"><span class="ic">💰</span><b>Daily cash</b><span>Cash, platform sales, deposit</span></a>' +
-        '<a class="big" href="#/new/reimburse"><span class="ic">🔁</span><b>Imprest received</b><span>Top-up / reimbursement</span></a>' +
-        '<a class="big" href="#/new/payout"><span class="ic">🏦</span><b>Platform payout</b><span>Card / Swiggy / Zomato paid to bank</span></a>' +
-        '<a class="big" href="#/imprest"><span class="ic">📒</span><b>Imprest & banking</b><span>Balances & banking sheet</span></a>' +
+        '<a class="big" href="#/new/dailyCash"><span class="ic">💰</span><b>Daily cash</b><span>Cash, other sales, expenses, deposit</span></a>' +
+        (salesCashCafe(o) ? '' : '<a class="big" href="#/new/reimburse"><span class="ic">🔁</span><b>Imprest received</b><span>Top-up / reimbursement</span></a>') +
+        (salesCashCafe(o) ? '<a class="big" href="#/imprest"><span class="ic">🏦</span><b>Banking sheet</b><span>Cash to bank & sales</span></a>'
+          : '<a class="big" href="#/imprest"><span class="ic">📒</span><b>Imprest & banking</b><span>Balances & banking sheet</span></a>') +
         '<a class="big" href="#/history"><span class="ic">📊</span><b>History</b><span>Entries & due list</span></a>' +
         '<a class="big" href="#/accounts"><span class="ic">🧾</span><b>Accounts</b><span>Vouchers & bills · export</span></a>' +
         '</div>' + installCard() +
@@ -650,7 +663,6 @@
 
   var FORMS = {
     bill: { title: 'Bill / voucher', photos: [['voucher', 'Voucher / payment proof (photo or PDF)', true], ['bill', 'Bill (photo or PDF, if any)', false]] },
-    payout: { title: 'Platform payout', photos: [['proof', 'Settlement / bank credit proof (optional)', false]] },
     voucher: { title: 'Petty voucher', photos: [['voucher', 'Voucher (photo or PDF)', true], ['bill', 'Bill (photo or PDF, if any)', false]] },
     dueBill: { title: 'Due bill', photos: [['bill', 'Bill (photo or PDF)', false]] },
     dailyCash: { title: 'Daily cash', photos: [['slip', 'Bank deposit slip (photo or PDF)', false]] },
@@ -724,8 +736,7 @@
         '<label for="amount">Amount (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
         '<label for="description">Bill description / note</label><input id="description" placeholder="e.g. 20 L milk">' +
         '<div class="row"><div><label for="billRef">Bill no.</label><input id="billRef"></div>' +
-        '<div class="paidOnly"' + hidP + '><label for="paymentMode">Paid by</label><select id="paymentMode">' +
-        listFor('PAYMENT_MODE').map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') + '</select></div></div>' +
+        '<div class="paidOnly"' + hidP + '><label for="paymentMode">Paid by</label><select id="paymentMode">' + payModeOptions(o) + '</select></div></div>' +
         '<p class="muted dueOnly"' + hidD + '>Saved as a <b>due bill</b>. When it is paid, open it in History or Accounts → <b>Mark paid</b> and add how it was paid.</p>';
     } else if (type === 'voucher') {
       body += '<label for="bookletNo">Voucher no. (from your booklet, optional)</label>' +
@@ -737,8 +748,7 @@
         '<label for="amount">Amount (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
         '<label for="description">Bill description</label><input id="description" placeholder="e.g. 20 L milk">' +
         '<div class="row"><div><label for="billRef">Bill ref no.</label><input id="billRef"></div>' +
-        '<div><label for="paymentMode">Paid by</label><select id="paymentMode">' +
-        listFor('PAYMENT_MODE').map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') + '</select></div></div>';
+        '<div><label for="paymentMode">Paid by</label><select id="paymentMode">' + payModeOptions(o) + '</select></div></div>';
     } else if (type === 'dueBill') {
       body += vendorField() +
         '<label for="amount">Amount (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
@@ -754,22 +764,16 @@
         modes.map(function (m) { return '<option>' + esc(m) + '</option>'; }).join('') + '</select></div>' +
         '<div><label for="refNo">Ref / UTR no.</label><input id="refNo"></div></div>' +
         '<label for="note">Note</label><textarea id="note" placeholder="e.g. Reimbursement for 1–15 Dec"></textarea>';
-    } else if (type === 'payout') {
-      var plats = listFor('PLATFORM');
-      body += '<p class="muted">Money a platform paid into the bank — card machine settlement, UPI, Swiggy or Zomato payout. ' +
-        'It lowers that platform\'s <b>pending</b> on the banking sheet.</p>' +
-        '<label for="platform">Platform <span class="req">*</span></label><select id="platform" required><option value="">Select platform…</option>' +
-        plats.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('') + '</select>' +
-        '<label for="amount">Amount paid to bank (₹) <span class="req">*</span></label><input id="amount" type="number" inputmode="decimal" step="0.01" min="0.01" required>' +
-        '<label for="refNo">Ref / UTR no.</label><input id="refNo">' +
-        '<label for="note">Note</label><textarea id="note" placeholder="e.g. Swiggy payout for 9–15 Dec"></textarea>';
     } else {
-      var pl = platInputs({});
+      var pl = platInputs({}, o.id);
       body += '<label for="cashAdded">Cash collected today (₹)</label><input id="cashAdded" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
         (pl ? '<label>Other sales today, not cash (₹)</label><div id="platBox" style="margin-bottom:8px">' + pl + '</div>' : '') +
+        '<label for="cashExpenses">Expenses paid from sales cash today (₹)</label><input id="cashExpenses" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
+        '<p class="muted" id="cashExpHint" style="margin:-4px 0 8px">' + (salesCashCafe(o) ? 'This cafe pays expenses from sales cash. ' : '') +
+        'Total of the day\'s bills paid from sales cash. It lowers the cash to bank.</p>' +
         '<label for="deposit">Deposited in bank today (₹)</label><input id="deposit" type="number" inputmode="decimal" step="0.01" min="0" value="0">' +
-        '<p class="muted">Cash not deposited stays as <b>banking due</b>. If cafe cash is used to refill the imprest, record it in ' +
-        '<b>Imprest received → From cafe cash</b>.</p>' +
+        '<p class="muted">Cash not deposited stays as <b>banking due</b>.' + (salesCashCafe(o) ? '' : ' If cafe cash is used to refill the imprest, record it in ' +
+        '<b>Imprest received → From cafe cash</b>.') + '</p>' +
         '<label for="remarks">Remarks</label><textarea id="remarks"></textarea>';
     }
     cfg.photos.forEach(function (p) {
@@ -818,6 +822,18 @@
     $app.querySelectorAll('#entry button[type=submit]').forEach(function (b) {
       b.addEventListener('click', function () { nextFlag = b.dataset.next === '1'; });
     });
+    if (type === 'dailyCash') {
+      var dEl = document.getElementById('date');
+      var showHint = function () { salesCashBills(o.id, dEl.value).then(function (t) {
+        var h = document.getElementById('cashExpHint');
+        if (!h) return;
+        h.innerHTML = (salesCashCafe(o) ? 'This cafe pays expenses from sales cash. ' : '') +
+          (t.count ? 'Bills marked <b>Sales cash</b> on ' + esc(dEl.value) + ': ' + t.count + ' · ' + inr(t.total) + '. ' : '') +
+          'Type the total paid from sales cash; it lowers the cash to bank.';
+      }); };
+      dEl.addEventListener('change', showHint);
+      showHint();
+    }
     if (type === 'voucher' || isBill) {
       loadFastHints(o.id).then(function (f) {
         fast = f;
@@ -858,13 +874,6 @@
       } else if (kind === 'dueBill') {
         payload.billNo = isBill ? val('billRef') : val('billNo');
         payload.note = isBill ? val('description') : val('note');
-      } else if (kind === 'payout') {
-        payload.platform = val('platform');
-        payload.amount = val('amount');
-        payload.refNo = val('refNo');
-        payload.note = val('note');
-        if (!payload.platform) errors.push('Pick the platform that paid.');
-        if (!(Number(payload.amount) > 0)) errors.push('Enter an amount more than 0.');
       } else if (kind === 'reimburse') {
         payload.amount = val('amount');
         payload.mode = val('mode');
@@ -873,11 +882,12 @@
         if (!(Number(payload.amount) > 0)) errors.push('Enter an amount more than 0.');
       } else {
         payload.cashAdded = val('cashAdded') || '0';
+        payload.cashExpenses = val('cashExpenses') || '0';
         payload.deposit = val('deposit') || '0';
         payload.remarks = val('remarks');
         var pb = document.getElementById('platBox');
         if (pb) payload.platforms = readPlat(pb).values;
-        var neg = ['cashAdded', 'deposit'].some(function (k) { return Number(payload[k]) < 0; }) ||
+        var neg = ['cashAdded', 'cashExpenses', 'deposit'].some(function (k) { return Number(payload[k]) < 0; }) ||
           Object.keys(payload.platforms || {}).some(function (k) { return Number(payload.platforms[k]) < 0; });
         if (neg) errors.push('Amounts cannot be negative.');
       }
@@ -916,8 +926,7 @@
           window.scrollTo(0, 0);
           return refreshCounts().then(function () { kickSync(false); });
         }
-        if (type === 'payout') state.impTab = 'banking';
-        location.hash = type === 'reimburse' || type === 'payout' ? '#/imprest' : '#/home';
+        location.hash = type === 'reimburse' ? '#/imprest' : '#/home';
         return refreshCounts().then(function () { render(); kickSync(false); });
       }).catch(function (e) {
         busy(btn, false);
@@ -928,7 +937,7 @@
 
   // ───────────── uploads (outbox) ─────────────
 
-  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash', reimburse: 'Imprest received', payout: 'Platform payout', attach: 'Photo added' };
+  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash', reimburse: 'Imprest received', attach: 'Photo added' };
 
   function viewUploads() {
     OM.db.all('outbox').then(function (items) {
@@ -1035,14 +1044,12 @@
       html = data.dailyCash.length ? data.dailyCash.map(function (d) {
         var pt = platText(d.Platform_Sales);
         return '<div class="item"><div class="main"><b>' + esc(d.Date) + '</b><div class="sub">Cash ' + inr(d.Cash_Added_For_Banking) +
-          ' · Deposit ' + inr(d.Deposit) + '</div>' + (pt ? '<div class="sub">' + pt + '</div>' : '') +
+          (Number(d.Cash_Expenses) ? ' · Expenses ' + inr(d.Cash_Expenses) : '') + ' · Deposit ' + inr(d.Deposit) + '</div>' + (pt ? '<div class="sub">' + pt + '</div>' : '') +
           (d.Remarks ? '<div class="sub">' + esc(d.Remarks) + '</div>' : '') + '<div class="sub">' + esc(d.Submitted_By) +
           (d.Deposit_Slip_URL ? ' · <a target="_blank" rel="noopener" href="' + esc(d.Deposit_Slip_URL) + '">deposit slip</a>' : '') + '</div>' +
           (!d.Deposit_Slip_URL && Number(d.Deposit) > 0 ? '<div class="sub" style="margin-top:6px">' + addPhotoBtn('dailyCash', d.Entry_ID, 'slip', d.Outlet_ID) + '</div>' : '') +
           (isManager() ? '<div class="sub" style="margin-top:6px">' + editBtn('dailyCash', d.Entry_ID) + '</div>' : '') + '</div></div>';
       }).join('') : '<div class="empty">No daily cash entries</div>';
-      var pays = data.payouts || [];
-      if (pays.length) html += '<h2 style="margin-top:14px">Platform payouts</h2>' + pays.map(payoutItem).join('');
     } else {
       var month = today().slice(0, 7);
       var byCat = {};
@@ -1069,17 +1076,6 @@
     });
   }
 
-  function payoutItem(p) {
-    var id = p.Payout_ID || p.ref, url = p.Proof_URL !== undefined ? p.Proof_URL : p.url;
-    var ref = p.Ref_No !== undefined ? p.Ref_No : p.refNo, note = p.Note !== undefined ? p.Note : p.note;
-    var oid = p.Outlet_ID || (outlet() ? outlet().id : '');
-    return '<div class="item"><div class="main"><b>' + esc(p.Platform || p.platform) + ' paid to bank</b>' +
-      '<div class="sub">' + esc(p.Date || p.date) + ' · ' + esc(id) + (ref ? ' · Ref ' + esc(ref) : '') + (note ? ' · ' + esc(note) : '') + '</div>' +
-      (url ? '<div class="sub"><a target="_blank" rel="noopener" href="' + esc(url) + '">proof</a></div>' : '') +
-      (!url || isManager() ? '<div class="sub" style="margin-top:6px">' + (!url ? addPhotoBtn('payout', id, 'proof', oid) : '') + editBtn('payout', id) + '</div>' : '') +
-      '</div><div class="amt" style="color:var(--ok)">' + inr(p.Amount_INR !== undefined ? p.Amount_INR : p.amount) + '</div></div>';
-  }
-
   // ───────────── imprest ─────────────
 
   function viewImprest() {
@@ -1087,12 +1083,13 @@
     if (!o) { location.hash = '#/home'; return; }
     var month = state.impMonth || today().slice(0, 7);
     var key = 'imprest_' + o.id + '_' + month;
-    var bankTab = state.impTab === 'banking';
-    $app.innerHTML = header('Imprest & banking', { outletPicker: true }) +
-      '<div class="seg" id="impSeg"><button type="button" data-it="imprest" class="' + (bankTab ? '' : 'on') + '">📒 Imprest</button>' +
-      '<button type="button" data-it="banking" class="' + (bankTab ? 'on' : '') + '">🏦 Banking sheet</button></div>' +
+    var cashOnly = salesCashCafe(o);                    // no imprest here: only the banking sheet
+    var bankTab = cashOnly || state.impTab === 'banking';
+    $app.innerHTML = header(cashOnly ? 'Banking sheet' : 'Imprest & banking', { outletPicker: true }) +
+      (cashOnly ? '' : '<div class="seg" id="impSeg"><button type="button" data-it="imprest" class="' + (bankTab ? '' : 'on') + '">📒 Imprest</button>' +
+      '<button type="button" data-it="banking" class="' + (bankTab ? 'on' : '') + '">🏦 Banking sheet</button></div>') +
       '<div class="card"><label for="impMonth">Month</label><input id="impMonth" type="month" value="' + esc(month) + '" max="' + today().slice(0, 7) + '">' +
-      (bankTab ? '<div class="row"><div><a class="btn accent" href="#/new/dailyCash">💰 Daily cash</a></div><div><a class="btn accent" href="#/new/payout">🏦 Platform payout</a></div></div>'
+      (bankTab ? '<a class="btn accent" href="#/new/dailyCash">💰 Daily cash</a>'
         : '<a class="btn accent" href="#/new/reimburse" id="impAdd">🔁 Record imprest received</a>') + '</div>' +
       '<div id="imp"><div class="empty">Loading…</div></div>';
     bindOutletPicker();
@@ -1140,11 +1137,11 @@
         '<div class="amt" style="color:' + (isIn ? 'var(--ok)' : notImprest ? 'var(--muted)' : 'inherit') + '">' + (isIn ? '+' : '−') + inr(l.amount) + '</div></div>';
     }).join('');
     var tools = isManager() ? '<div class="card"><h2>Imprest & banking register (Google Sheet)</h2>' +
-      '<p class="muted">Date-wise imprest register with expense heads, and the banking sheet with platform sales and payouts. Updated automatically every morning.</p>' +
+      '<p class="muted">' + (L.expenseFrom === 'SALES_CASH' ? 'Date-wise banking sheet with cash expenses and platform sales.' : 'Date-wise imprest register with expense heads, and the banking sheet with platform sales.') + ' Updated automatically every morning.</p>' +
       '<button class="btn light" data-build="' + esc(L.outletId) + '">📄 Open sheet — ' + esc(L.outletName) + '</button>' +
       (isAdmin() || activeOutlets().length > 1 ? '<button class="btn light" data-build="ALL">📚 Build for all outlets</button>' : '') +
       '<div id="buildMsg" class="muted"></div></div>' : '';
-    if (state.impTab === 'banking') {
+    if (state.impTab === 'banking' || L.expenseFrom === 'SALES_CASH') {
       el.innerHTML = bankingHtml(L) + tools + '<p class="muted center">' + (stale ? 'Saved copy · refreshing…' : 'Updated ' + ago(L.fetchedAt)) + '</p>';
       bindAddPhoto(el, function () { drawImprest(L, stale); });
       bindEdit(el, viewImprest);
@@ -1164,7 +1161,7 @@
       (L.otherPaid ? '<div class="stat"><span class="muted">Paid by UPI etc. (not from imprest)</span><span class="muted">' + inr(L.otherPaid) + '</span></div>' : '') +
       '</div>' +
       (L.banking ? '<div class="card"><div class="stat"><span>Cash banking due</span><b style="color:' + (L.banking.closing > 0 ? 'var(--warn)' : 'var(--ok)') + '">' +
-        inr(L.banking.closing) + '</b></div>' + (L.banking.platformPending ? '<div class="stat"><span>Platforms still to pay</span><b>' + inr(L.banking.platformPending) + '</b></div>' : '') +
+        inr(L.banking.closing) + '</b></div>' +
         '<button type="button" class="btn light" id="toBank">🏦 Open banking sheet</button></div>' : '') +
       '<div class="card"><h2>Expense heads</h2>' + (cats.length ? cats.map(function (c) {
         return '<div class="stat"><span>' + esc(c) + '</span><span>' + inr(L.byCategory[c]) + '</span></div>';
@@ -1178,40 +1175,61 @@
     bindBuild(el, L);
   }
 
-  /** Banking sheet of one month: cash to bank, platform sales vs payouts, date-wise table. */
+  /** Banking sheet of one month: cash to bank, sales per platform, date-wise table. */
   function bankingHtml(L) {
-    var B = L.banking || { days: [], platforms: [], platformNames: [], payouts: [] };
+    var B = L.banking || { days: [], platforms: [], platformNames: [] };
     var PN = B.platformNames || [];
     var plat = (B.platforms || []).map(function (p) {
-      return '<div class="item"><div class="main"><b>' + esc(p.name) + '</b><div class="sub">' +
-        (p.opening ? 'From before ' + inr(p.opening) + ' · ' : '') + 'Sales ' + inr(p.sales) + ' · Paid to bank ' + inr(p.received) + '</div></div>' +
-        '<div class="amt" style="color:' + (p.pending > 0 ? 'var(--warn)' : 'var(--ok)') + '">' + inr(p.pending) + '</div></div>';
+      return '<div class="stat"><span>' + esc(p.name) + '</span><span>' + inr(p.sales) + '</span></div>';
     }).join('');
     var th = function (t) { return '<th>' + esc(t) + '</th>'; };
     var td = function (n) { return '<td class="n">' + (n ? inr(n) : '') + '</td>'; };
-    var table = B.days.length ? '<div class="tbl"><table><thead><tr>' + th('Date') + th('Cash') + th('Deposited') + th('To imprest') + th('Cash due') +
-      PN.map(function (n) { return th(n); }).join('') + th('Total sales') + PN.map(function (n) { return th(n + ' paid'); }).join('') + '</tr></thead><tbody>' +
+    var imp = L.expenseFrom !== 'SALES_CASH';
+    var table = B.days.length ? '<div class="tbl"><table><thead><tr>' + th('Date') + th('Cash') + th('Expenses') + th('Deposited') + (imp ? th('To imprest') : '') + th('Cash due') +
+      PN.map(function (n) { return th(n); }).join('') + th('Total sales') + '</tr></thead><tbody>' +
       B.days.map(function (x) {
-        return '<tr><td>' + esc(x.date.slice(8)) + '</td>' + td(x.collected) + td(x.deposit) + td(x.toImprest) + '<td class="n"><b>' + inr(x.due) + '</b></td>' +
-          PN.map(function (n) { return td(x.sales[n]); }).join('') + '<td class="n"><b>' + inr(x.totalSales) + '</b></td>' +
-          PN.map(function (n) { return td(x.payouts[n]); }).join('') + '</tr>';
-      }).join('') + '</tbody><tfoot><tr><td>Total</td>' + td(B.collected) + td(B.deposited) + td(B.toImprest) + '<td class="n">' + inr(B.closing) + '</td>' +
-      B.platforms.map(function (p) { return td(p.sales); }).join('') + td(B.totalSales) + B.platforms.map(function (p) { return td(p.received); }).join('') +
+        return '<tr><td>' + esc(x.date.slice(8)) + '</td>' + td(x.collected) + td(x.expenses) + td(x.deposit) + (imp ? td(x.toImprest) : '') + '<td class="n"><b>' + inr(x.due) + '</b></td>' +
+          PN.map(function (n) { return td(x.sales[n]); }).join('') + '<td class="n"><b>' + inr(x.totalSales) + '</b></td></tr>';
+      }).join('') + '</tbody><tfoot><tr><td>Total</td>' + td(B.collected) + td(B.expenses) + td(B.deposited) + (imp ? td(B.toImprest) : '') + '<td class="n">' + inr(B.closing) + '</td>' +
+      B.platforms.map(function (p) { return td(p.sales); }).join('') + td(B.totalSales) +
       '</tr></tfoot></table></div>' : '<div class="empty">No daily cash this month</div>';
     return '<div class="card"><h2>' + esc(L.monthLabel) + ' — cash to bank</h2>' +
       '<div class="stat"><span>Opening banking due</span><span>' + inr(B.opening) + '</span></div>' +
       '<div class="stat"><span>Cash collected</span><span style="color:var(--ok)">+' + inr(B.collected) + '</span></div>' +
+      '<div class="stat"><span>Expenses paid from sales cash</span><span>−' + inr(B.expenses) + '</span></div>' +
       '<div class="stat"><span>Deposited in bank</span><span>−' + inr(B.deposited) + '</span></div>' +
-      '<div class="stat"><span>Used to refill imprest</span><span>−' + inr(B.toImprest) + '</span></div>' +
+      (imp || B.toImprest ? '<div class="stat"><span>Used to refill imprest</span><span>−' + inr(B.toImprest) + '</span></div>' : '') +
       '<div class="stat"><span>Cash banking due</span><b style="color:' + (B.closing > 0 ? 'var(--warn)' : 'var(--ok)') + '">' + inr(B.closing) + '</b></div></div>' +
-      '<div class="card list"><h2>Platforms</h2>' +
-      '<div class="stat"><span>Total sales (cash + platforms)</span><b>' + inr(B.totalSales) + '</b></div>' +
-      '<div class="stat"><span>Platform sales</span><span>' + inr(B.platformSales) + '</span></div>' +
-      '<div class="stat"><span>Paid into bank by platforms</span><span style="color:var(--ok)">' + inr(B.platformReceived) + '</span></div>' +
-      '<div class="stat"><span>Still to come from platforms</span><b style="color:' + (B.platformPending > 0 ? 'var(--warn)' : 'var(--ok)') + '">' + inr(B.platformPending) + '</b></div>' +
-      (plat || '<div class="empty">No platform sales yet. Enter them on Daily cash.</div>') + '</div>' +
-      '<div class="card"><h2>Date wise</h2>' + table + '</div>' +
-      '<div class="card list"><h2>Platform payouts</h2>' + ((B.payouts || []).length ? B.payouts.slice().reverse().map(payoutItem).join('') : '<div class="empty">None this month</div>') + '</div>';
+      '<div class="card"><h2>Sales</h2>' +
+      '<div class="stat"><span>Cash</span><span>' + inr(B.collected) + '</span></div>' + plat +
+      '<div class="stat"><span>Other sales (not cash)</span><span>' + inr(B.platformSales) + '</span></div>' +
+      '<div class="stat"><span>Total sales</span><b>' + inr(B.totalSales) + '</b></div>' +
+      (PN.length ? '' : '<div class="empty">No platforms set for this cafe.</div>') + '</div>' +
+      '<div class="card"><h2>Date wise</h2>' + table + '</div>';
+  }
+
+  /** Bills marked "Sales cash" for one cafe and day: on this phone (waiting) + from the last History download. */
+  function salesCashBills(oid, date) {
+    var seen = {}, total = 0, count = 0;
+    function add(cid, amt) { if (cid && seen[cid]) return; if (cid) seen[cid] = 1; total += Number(amt) || 0; count++; }
+    return Promise.all([OM.db.all('outbox'), OM.db.get('cache', 'history_' + oid)]).then(function (r) {
+      (r[0] || []).forEach(function (i) {
+        if (i.type === 'voucher' && i.payload.outletId === oid && i.payload.date === date && i.payload.paymentMode === 'Sales cash') add(i.payload.clientId, i.payload.amount);
+      });
+      ((r[1] && r[1].vouchers) || []).forEach(function (v) {
+        if (String(v.Date) === date && v.Payment_Mode === 'Sales cash') add(v.Client_ID, v.Amount_INR);
+      });
+      return { total: Math.round(total * 100) / 100, count: count };
+    }).catch(function () { return { total: 0, count: 0 }; });
+  }
+
+  /** "Paid by" choices for a bill; the cafe's usual way first (Sales cash or Imprest Cash). */
+  function payModeOptions(o) {
+    var modes = listFor('PAYMENT_MODE');
+    var first = salesCashCafe(o) ? 'Sales cash' : 'Imprest Cash';
+    if (modes.indexOf(first) === -1) modes.unshift(first);
+    modes = [first].concat(modes.filter(function (m) { return m !== first; }));
+    return modes.map(function (v) { return '<option>' + esc(v) + '</option>'; }).join('');
   }
 
   function bindBuild(el, L) {
@@ -1509,6 +1527,11 @@
         '<label>Area / city</label><input id="oarea" value="' + esc(o.area) + '" placeholder="e.g. Indore, MP">' +
         '<label>Imprest amount (₹) — fixed float this outlet holds, e.g. 20000</label><input id="oimp" type="number" step="0.01" min="0" value="' + esc(o.openingImprest) + '">' +
         '<p class="muted">Expenses are paid from this amount; each reimbursement refills it back to this amount.</p>' +
+        '<label for="oexp">Expenses paid from</label><select id="oexp">' +
+        [['IMPREST', 'Imprest (petty cash float)'], ['SALES_CASH', 'Sales cash directly (no imprest)']].map(function (m) {
+          return '<option value="' + m[0] + '"' + ((o.expenseFrom || 'IMPREST') === m[0] ? ' selected' : '') + '>' + m[1] + '</option>';
+        }).join('') + '</select>' +
+        '<p class="muted">Sales cash: bills default to <b>Sales cash</b>, daily cash takes the day\'s expenses, and the imprest screens are hidden.</p>' +
         '<label>Opening banking due (₹) — cafe cash not yet deposited when you started using the app</label><input id="obank" type="number" step="0.01" min="0" value="' + esc(o.openingBankingDue || 0) + '">' +
         '<label class="check"><input type="checkbox" id="oact"' + (o.active ? ' checked' : '') + '> Active</label>' +
         '<div id="oErr" class="err"></div><button class="btn accent">Save outlet</button>' +
@@ -1527,7 +1550,7 @@
         OM.api.call('saveOutlet', {
           id: o.id, name: document.getElementById('oname').value, code: document.getElementById('ocode').value,
           area: document.getElementById('oarea').value, openingImprest: document.getElementById('oimp').value, openingBankingDue: document.getElementById('obank').value,
-          active: document.getElementById('oact').checked
+          expenseFrom: document.getElementById('oexp').value, active: document.getElementById('oact').checked
         }).then(saveBoot).then(function () { toast('Outlet saved ✓'); location.hash = '#/admin/outlets'; })
           .catch(function (e) { busy(btn, false); document.getElementById('oErr').textContent = e.message; });
       };
@@ -1535,7 +1558,7 @@
     }
     $app.innerHTML = header('Outlets', { back: '#/more', sub: false }) +
       '<div class="card list">' + (outlets.length ? outlets.map(function (x) {
-        return '<div class="item"><div class="main"><b>' + esc(x.name) + '</b><div class="sub">' + esc(x.code) + ' · ' + esc(x.area || '—') + ' · Imprest ' + inr(x.openingImprest) +
+        return '<div class="item"><div class="main"><b>' + esc(x.name) + '</b><div class="sub">' + esc(x.code) + ' · ' + esc(x.area || '—') + (x.expenseFrom === 'SALES_CASH' ? ' · Expenses from sales cash' : ' · Imprest ' + inr(x.openingImprest)) +
           (x.active ? '' : ' · <span class="pill bad">Inactive</span>') + '</div></div><a class="btn sm light" href="#/admin/outlets/' + esc(x.id) + '">Edit</a></div>';
       }).join('') : '<div class="empty">No outlets yet</div>') + '</div>' +
       '<a class="btn accent" href="#/admin/outlets/new">+ Add outlet</a>';
@@ -1602,24 +1625,53 @@
     };
   }
 
-  var listTab = 'VENDOR';
+  var listTab = 'VENDOR', platCafe = '';
   function viewAdminLists() {
-    var items = (state.boot.lists[listTab] || []).slice().sort(function (a, b) { return a.value.localeCompare(b.value); });
+    var plat = listTab === 'PLATFORM';
+    var all = state.boot.lists[listTab] || [];
+    var items = (plat ? all.filter(function (l) { return (l.outletId || '') === platCafe; }) : all.slice())
+      .sort(function (a, b) { return plat ? 0 : a.value.localeCompare(b.value); });
+    var cafes = state.boot.outlets || [];
+    var cafeName = function (id) { var c = cafes.filter(function (x) { return x.id === id; })[0]; return c ? c.name : id; };
+    var platHead = '';
+    if (plat) {
+      var ownOn = platCafe && items.some(function (l) { return l.active; });
+      platHead = '<div class="card"><label for="platCafe">Other sales (not cash) for</label><select id="platCafe">' +
+        '<option value="">All cafés — default list</option>' + cafes.map(function (c) {
+          return '<option value="' + esc(c.id) + '"' + (c.id === platCafe ? ' selected' : '') + '>' + esc(c.name) + '</option>';
+        }).join('') + '</select>' +
+        '<p class="muted">' + (!platCafe ? 'Cafés without their own list use this one.'
+          : ownOn ? esc(cafeName(platCafe)) + ' uses only the platforms switched on below.'
+          : esc(cafeName(platCafe)) + ' has no list of its own yet, so it uses the default list: ' + esc(platformsFor(platCafe).join(', ') || 'none') + '.') + '</p>' +
+        (platCafe && !items.length ? '<button type="button" class="btn light" id="copyDef">Copy the default list to ' + esc(cafeName(platCafe)) + '</button>' : '') + '</div>';
+    }
     $app.innerHTML = header('Lists', { back: '#/more', sub: false }) +
       '<div class="seg">' + [['VENDOR', 'Vendors'], ['CATEGORY', 'Categories'], ['PAYMENT_MODE', 'Pay modes'], ['PLATFORM', 'Platforms']].map(function (t) {
         return '<button data-l="' + t[0] + '" class="' + (listTab === t[0] ? 'on' : '') + '">' + t[1] + '</button>';
-      }).join('') + '</div>' +
-      '<form class="card" id="lf"><div class="row"><input id="lv" placeholder="Add new…" required><button class="btn sm accent" style="flex:0 0 auto">Add</button></div></form>' +
+      }).join('') + '</div>' + platHead +
+      '<form class="card" id="lf"><div class="row"><input id="lv" placeholder="' + (plat ? 'Add platform, e.g. Paytm, Fudr…' : 'Add new…') + '" required><button class="btn sm accent" style="flex:0 0 auto">Add</button></div></form>' +
       '<div class="card list">' + (items.length ? items.map(function (l) {
-        return '<div class="item"><div class="main"><b>' + esc(l.value) + '</b>' + (l.outletId ? '<div class="sub">Only ' + esc(l.outletId) + '</div>' : '') + '</div>' +
+        return '<div class="item"><div class="main"><b>' + esc(l.value) + '</b>' + (l.outletId && !plat ? '<div class="sub">Only ' + esc(cafeName(l.outletId)) + '</div>' : '') + '</div>' +
           '<label class="check" style="margin:0"><input type="checkbox" data-v="' + esc(l.value) + '" data-o="' + esc(l.outletId) + '"' + (l.active ? ' checked' : '') + '> On</label></div>';
       }).join('') : '<div class="empty">Empty</div>') + '</div>';
     $app.querySelectorAll('[data-l]').forEach(function (b) { b.onclick = function () { listTab = b.dataset.l; viewAdminLists(); }; });
+    var pc = document.getElementById('platCafe');
+    if (pc) pc.onchange = function () { platCafe = pc.value; viewAdminLists(); };
+    var cd = document.getElementById('copyDef');
+    if (cd) cd.onclick = function () {
+      var defs = platformsFor('__none__'), cafe = platCafe;
+      busy(cd, true, 'Copying…');
+      defs.reduce(function (p, v) {
+        return p.then(function () { return OM.api.call('addListValue', { type: 'PLATFORM', value: v, outletId: cafe }); });
+      }, Promise.resolve()).then(function () { return OM.api.call('bootstrap', {}); }).then(function (b) {
+        state.boot.lists = b.lists; OM.db.put('kv', state.boot, 'boot'); toast('Copied ✓'); viewAdminLists();
+      }).catch(function (e) { busy(cd, false); apiError(e); });
+    };
     document.getElementById('lf').onsubmit = function (ev) {
       ev.preventDefault();
       var v = document.getElementById('lv').value.trim();
       if (!v) return;
-      OM.api.call('addListValue', { type: listTab, value: v, outletId: '' }).then(function (lists) {
+      OM.api.call('addListValue', { type: listTab, value: v, outletId: plat ? platCafe : '' }).then(function (lists) {
         state.boot.lists = lists; OM.db.put('kv', state.boot, 'boot'); toast('Added ✓'); viewAdminLists();
       }).catch(apiError);
     };

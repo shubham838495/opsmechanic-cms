@@ -76,9 +76,10 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
   - Opening = the outlet's `Opening_Imprest` + earlier reimbursements − earlier imprest-paid vouchers.
   - Only vouchers whose `Payment_Mode` is in `IMPREST_PAYMENT_MODES` reduce the cash. UPI does not.
   - To reimburse = imprest amount − closing.
-- **Banking due** (`bankingLedger_`): opening banking due + `Cash_Added_For_Banking` − `Deposit` − reimbursements with mode `From cafe cash` (`CAFE_CASH_MODE`).
+- **Banking due** (`bankingLedger_`): opening banking due + `Cash_Added_For_Banking` − `Cash_Expenses` − `Deposit` − reimbursements with mode `From cafe cash` (`CAFE_CASH_MODE`).
   - Due bills paid later with `Pay_Mode` exactly `Imprest Cash` leave the imprest on `Paid_On`.
-- **Platforms** (`bankingLedger_`): daily cash keeps per-platform sales as JSON in `Platform_Sales` (`platformSales_`); `Platform_Payouts` rows (`PAY-…`) are money a platform paid into the bank. Pending per platform = earlier sales − earlier payouts + month's sales − month's payouts. Platform names come from the `PLATFORM` list.
+- **Platforms** (`bankingLedger_`): daily cash keeps per-platform sales as JSON in `Platform_Sales` (`platformSales_`). There are no payouts: only sales per day and per month. A café's platforms are its own `PLATFORM` Lists rows (`Outlet_ID` set) if it has any active ones, else the common rows (`platformsFor_` on the server, `platformsFor` in the app; keep them the same).
+- **Expense mode** (`Outlets.Expense_From`, `expenseFrom_`): `IMPREST` (default) or `SALES_CASH`. Sales-cash cafés default bills to payment mode `Sales cash` (not an imprest mode), hide the imprest screens, and get only the banking block in the register sheet. Money spent from sales cash is typed on daily cash as `Cash_Expenses`; bills marked `Sales cash` do not change any balance themselves.
 - **Cancelled entries** (`cancelRecord_`, ADMIN/MANAGER): the row stays with text in its `Cancelled` column and is logged. Every total, balance, history, hint and duplicate check reads entries through `liveAll_`, never `readAll_`; Accounts shows them only with status `cancelled`.
 - **Expense head** = `Category || Vendor_Name || 'Other'`. Category is optional.
 - **Booklet numbers** (`Booklet_No`) are optional and unique per outlet. The server rejects repeats. The app suggests the next number from `bootstrap.hints`.
