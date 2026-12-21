@@ -554,4 +554,65 @@ ok('expenses paid from sales cash: cafe setting, daily cash amount lowers bankin
   assert.deepStrictEqual(tot.slice(0, 6), ['TOTAL', 5000, 700, 2000, 0, 3200]);
 });
 
+ok('text starting with = + - @ is stored as text, never run as a formula', () => {
+  const o = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Text Test', code: 'TXT', area: 'Indore', openingImprest: 1000 } })
+    .data.outlets.find((x) => x.code === 'TXT');
+  const pic = { voucher: { data: tinyJpeg, mime: 'image/jpeg' } };
+  const v = g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'formform-1', outletId: o.id, date: today, vendor: '@Dairy',
+    description: '-2 kg paneer', category: '=HYPERLINK("http://x")', amount: 10, paymentMode: 'UPI', photos: pic } });
+  assert(v.ok, JSON.stringify(v));
+  const raw = g.__state.getSS().getSheetByName('Vouchers').rows.find((r) => r.includes("'-2 kg paneer"));
+  assert(raw, 'written with a leading apostrophe');
+  assert(raw.includes("'=HYPERLINK(\"http://x\")") && raw.includes("'@Dairy"));
+  const row = g.readAll_('Vouchers').find((x) => x.Voucher_ID === v.data.id);
+  assert.strictEqual(row.Description, '-2 kg paneer', 'read back without the apostrophe');
+  assert.strictEqual(row.Vendor_Name, '@Dairy');
+  // A correction rewrites the whole row: the old formula-like cells stay protected.
+  assert(g.post({ action: 'editRecord', token: A(), data: { kind: 'voucher', id: v.data.id, reason: 'typo', changes: { Amount_INR: 12 } } }).ok);
+  const raw2 = g.__state.getSS().getSheetByName('Vouchers').rows.find((r) => r.includes(v.data.id));
+  assert(raw2.includes("'-2 kg paneer") && !raw2.includes("''-2 kg paneer"), JSON.stringify(raw2));
+  assert.strictEqual(g.readAll_('Vouchers').find((x) => x.Voucher_ID === v.data.id).Description, '-2 kg paneer');
+});
+
+ok('correction cannot move daily cash onto a day that already has one', () => {
+  const o = g.post({ action: 'bootstrap', token: A() }).data.outlets.find((x) => x.code === 'TXT');
+  assert(g.post({ action: 'submitDailyCash', token: A(), data: { clientId: 'movemove-0', outletId: o.id, date: today, cashAdded: 50, deposit: 0 } }).ok);
+  const dc = g.post({ action: 'submitDailyCash', token: A(), data: { clientId: 'movemove-1', outletId: o.id, date: yesterday, cashAdded: 100, deposit: 0 } });
+  assert(dc.ok, JSON.stringify(dc));
+  const r = g.post({ action: 'editRecord', token: A(), data: { kind: 'dailyCash', id: dc.data.id, reason: 'wrong day', changes: { Date: today } } });
+  assert.strictEqual(r.code, 'VALIDATION', JSON.stringify(r));
+  assert(/already saved/.test(r.error));
+  assert(g.post({ action: 'editRecord', token: A(), data: { kind: 'dailyCash', id: dc.data.id, reason: 'same day ok', changes: { Date: yesterday, Remarks: 'x' } } }).ok);
+});
+
+ok('imprest amount: a change counts from this month on, never rewrites the balance or earlier months', () => {
+  const sv = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Float Test', code: 'FLT', area: 'Indore', openingImprest: 20000 } });
+  let o = sv.data.outlets.find((x) => x.code === 'FLT');
+  // Still being set up (no entries): the amount is also the opening balance.
+  const set = g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Float Test', code: 'FLT', openingImprest: 18000 } });
+  o = set.data.outlets.find((x) => x.code === 'FLT');
+  assert.strictEqual(o.openingImprest, 18000); assert.strictEqual(o.openingBalance, 18000);
+  const month = today.slice(0, 7), prev = g.prevMonth_(month);
+  const pic = { voucher: { data: tinyJpeg, mime: 'image/jpeg' } };
+  assert(g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'fltfltfl-1', outletId: o.id, date: prev + '-10', vendor: 'Dairy', amount: 1000, paymentMode: 'Imprest Cash', photos: pic } }).ok);
+  const before = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month: prev } }).data;
+  assert.deepStrictEqual([before.imprestAmount, before.opening, before.closing, before.toReimburse], [18000, 18000, 17000, 1000]);
+  // Float raised to 25,000.
+  o = g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Float Test', code: 'FLT', openingImprest: 25000, openingBalance: 18000 } })
+    .data.outlets.find((x) => x.code === 'FLT');
+  assert.strictEqual(o.openingImprest, 25000); assert.strictEqual(o.openingBalance, 18000);
+  const old = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month: prev } }).data;
+  assert.deepStrictEqual([old.imprestAmount, old.opening, old.closing, old.toReimburse], [18000, 18000, 17000, 1000], 'last month unchanged');
+  const now = g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month } }).data;
+  assert.deepStrictEqual([now.imprestAmount, now.opening, now.toReimburse], [25000, 17000, 8000]);
+  // Saving again without a change adds nothing; a second change in the same month replaces the first.
+  g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Float Test', code: 'FLT', openingImprest: 25000 } });
+  g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Float Test', code: 'FLT', openingImprest: 24000 } });
+  const changes = JSON.parse(g.readAll_('Outlets').find((x) => x.Outlet_Code === 'FLT').Imprest_Amount);
+  assert.deepStrictEqual(changes, [{ from: month, amount: 24000 }]);
+  // The opening balance changes only when asked for.
+  g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Float Test', code: 'FLT', openingImprest: 24000, openingBalance: 18500 } });
+  assert.strictEqual(g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month: prev } }).data.opening, 18500);
+});
+
 console.log('\n' + pass + ' backend checks passed');

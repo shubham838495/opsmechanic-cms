@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.5.0';
+  var APP_VERSION = '1.5.1';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -597,7 +597,7 @@
   function logout(expired) {
     return refreshCounts().then(function () {
       if (!expired && state.pending + state.failed > 0 &&
-          !confirm((state.pending + state.failed) + ' entries are not uploaded yet. They stay on this phone and upload after the next login. Log out?')) return;
+          !confirm((state.pending + state.failed) + ' entries are not uploaded yet. They stay on this phone and upload the next time you log in here. Log out?')) return;
       return OM.db.del('kv', 'token').then(function () {
         if (expired) return;
         return OM.db.del('kv', 'boot');
@@ -1014,10 +1014,12 @@
           : i.status === 'error' ? '<span class="pill bad">Needs fix</span>'
           : i.status === 'uploading' ? '<span class="pill blue">Uploading</span>'
           : '<span class="pill warn">Waiting</span>';
+        var other = i.status !== 'done' && OM.sync.otherOwner(i, state.boot && state.boot.user);
         var amt = p.amount ? inr(p.amount) : p.deposit !== undefined ? 'Dep ' + inr(p.deposit) : '';
         return '<div class="item"><div class="main"><b>' + esc(TYPE_LABEL[i.type]) + (p.vendor ? ' · ' + esc(p.vendor) : '') + (p.label ? ' · ' + esc(p.label) : '') + '</b>' +
           '<div class="sub">' + esc(p.date) + ' · ' + pill + (i.serverId ? ' · ' + esc(i.serverId) : '') +
           (i.attempts && i.status !== 'done' ? ' · tried ' + i.attempts + '×' : '') + '</div>' +
+          (other ? '<div class="sub">Saved by ' + esc(i.owner.name) + ' — uploads when they log in on this phone</div>' : '') +
           (i.lastError && i.status !== 'done' ? '<div class="err">' + esc(i.lastError) + '</div>' : '') +
           (i.status === 'error' ? '<div style="margin-top:6px;display:flex;gap:6px"><button class="btn sm light" data-retry="' + esc(i.clientId) + '">Retry</button>' +
             '<button class="btn sm danger" data-del="' + esc(i.clientId) + '">Delete</button></div>' : '') +
@@ -1619,7 +1621,11 @@
         '<label>Short code * (2–6 letters, used in voucher numbers)</label><input id="ocode" required value="' + esc(o.code) + '" placeholder="e.g. NPL" style="text-transform:uppercase">' +
         '<label>Area / city</label><input id="oarea" value="' + esc(o.area) + '" placeholder="e.g. Indore, MP">' +
         '<label>Imprest amount (₹) — fixed float this outlet holds, e.g. 20000</label><input id="oimp" type="number" step="0.01" min="0" value="' + esc(o.openingImprest) + '">' +
-        '<p class="muted">Expenses are paid from this amount; each reimbursement refills it back to this amount.</p>' +
+        '<p class="muted">Expenses are paid from this amount; each reimbursement refills it back to this amount.' +
+        (o.id ? ' A new amount counts from this month on: earlier months stay as they were. Record the extra cash given as a reimbursement.' : '') + '</p>' +
+        (o.id ? '<label>Opening imprest balance (₹) — cash in the imprest when you started using the app</label>' +
+          '<input id="obal" type="number" step="0.01" value="' + esc(o.openingBalance === undefined ? o.openingImprest : o.openingBalance) + '">' +
+          '<p class="muted">Change this only to fix a wrong start: it moves the balance of every month.</p>' : '') +
         '<label for="oexp">Expenses paid from</label><select id="oexp">' +
         [['IMPREST', 'Imprest (petty cash float)'], ['SALES_CASH', 'Sales cash directly (no imprest)']].map(function (m) {
           return '<option value="' + m[0] + '"' + ((o.expenseFrom || 'IMPREST') === m[0] ? ' selected' : '') + '>' + m[1] + '</option>';
@@ -1643,6 +1649,7 @@
         OM.api.call('saveOutlet', {
           id: o.id, name: document.getElementById('oname').value, code: document.getElementById('ocode').value,
           area: document.getElementById('oarea').value, openingImprest: document.getElementById('oimp').value, openingBankingDue: document.getElementById('obank').value,
+          openingBalance: document.getElementById('obal') ? document.getElementById('obal').value : '',
           expenseFrom: document.getElementById('oexp').value, active: document.getElementById('oact').checked
         }).then(saveBoot).then(function () { toast('Outlet saved ✓'); location.hash = '#/admin/outlets'; })
           .catch(function (e) { busy(btn, false); document.getElementById('oErr').textContent = e.message; });

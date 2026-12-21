@@ -36,7 +36,7 @@ var FIRST_RUN_OUTLETS = [];
 
 var SCHEMA = {
   Outlets:    ['Outlet_ID', 'Outlet_Code', 'Outlet_Name', 'Area', 'Opening_Imprest', 'Active', 'Created_At', 'Opening_Banking_Due',
-               'Expense_From'],
+               'Expense_From', 'Imprest_Amount'],
   Users:      ['User_ID', 'Name', 'Username', 'Pass_Hash', 'Salt', 'Role', 'Outlet_IDs', 'Active', 'Created_At', 'Last_Login',
                'Email', 'Report_Frequency', 'Last_Report_Sent'],
   Lists:      ['Type', 'Value', 'Outlet_ID', 'Active'],
@@ -59,7 +59,7 @@ var SCHEMA = {
 var TEXT_COLUMNS = ['Outlet_ID', 'Outlet_Code', 'User_ID', 'Username', 'Outlet_IDs', 'Value', 'Voucher_ID',
   'Client_ID', 'Date', 'Bill_Ref_No', 'Bill_ID', 'Bill_No', 'Entry_ID', 'Reimb_ID', 'Ref_No', 'Booklet_No', 'Key', 'Created_On_Device',
   'Synced_At', 'Paid_On', 'Created_At', 'Last_Login', 'Timestamp', 'Last_Report_Sent',
-  'Pay_Ref', 'Platform_Sales', 'Cancelled', 'Expense_From'];
+  'Pay_Ref', 'Platform_Sales', 'Cancelled', 'Expense_From', 'Imprest_Amount'];
 
 var DEFAULT_LISTS = {
   CATEGORY: ['Raw Material', 'Milk', 'Ice', 'Bakery Purchase', 'Water', 'Cleaning', 'Maintenance',
@@ -324,7 +324,7 @@ function readAll_(name) {
   var out = [];
   for (var i = 0; i < values.length; i++) {
     var o = { _row: i + 2 };
-    for (var j = 0; j < h.length; j++) o[h[j]] = values[i][j] instanceof Date ? fmtDate_(values[i][j]) : values[i][j];
+    for (var j = 0; j < h.length; j++) o[h[j]] = values[i][j] instanceof Date ? fmtDate_(values[i][j]) : unquote_(values[i][j]);
     out.push(o);
   }
   return out;
@@ -335,10 +335,18 @@ function liveAll_(name) {
   return readAll_(name).filter(function (r) { return !String(r.Cancelled || ''); });
 }
 
+/**
+ * Sheets runs text that starts with = + - or @ as a formula ("-2 kg paneer" shows #ERROR!, and a typed
+ * formula would run in the owner's sheet). A leading apostrophe keeps it as plain text; unquote_ takes
+ * it off again on read, in case the sheet hands it back.
+ */
+function cellText_(v) { return typeof v === 'string' && /^[=+\-@]/.test(v) ? "'" + v : v; }
+function unquote_(v) { return typeof v === 'string' && /^'[=+\-@]/.test(v) ? v.slice(1) : v; }
+
 function appendObj_(name, obj) {
   var sh = sheet_(name);
   var h = headers_(sh);
-  sh.appendRow(h.map(function (k) { return obj[k] === undefined || obj[k] === null ? '' : obj[k]; }));
+  sh.appendRow(h.map(function (k) { return obj[k] === undefined || obj[k] === null ? '' : cellText_(obj[k]); }));
 }
 
 function updateRow_(name, row, patch) {
@@ -347,7 +355,8 @@ function updateRow_(name, row, patch) {
   var range = sh.getRange(row, 1, 1, h.length);
   var cur = range.getValues()[0];
   h.forEach(function (k, i) { if (patch[k] !== undefined) cur[i] = patch[k]; });
-  range.setValues([cur]);
+  // The whole row is written back, so old cells need the same protection as the new ones.
+  range.setValues([cur.map(cellText_)]);
 }
 
 /** Returns the existing record for this Client_ID, or null. */
@@ -362,7 +371,7 @@ function findByClientId_(name, clientId) {
     if (String(ids[i][0]) === clientId) {
       var row = sh.getRange(i + 2, 1, 1, h.length).getValues()[0];
       var o = { _row: i + 2 };
-      h.forEach(function (k, j) { o[k] = row[j] instanceof Date ? fmtDate_(row[j]) : row[j]; });
+      h.forEach(function (k, j) { o[k] = row[j] instanceof Date ? fmtDate_(row[j]) : unquote_(row[j]); });
       return o;
     }
   }
@@ -453,7 +462,8 @@ function bootstrap_(d, user) {
     .filter(function (o) { return canAccessOutlet_(user, o.Outlet_ID); })
     .map(function (o) {
       return { id: String(o.Outlet_ID), code: String(o.Outlet_Code), name: String(o.Outlet_Name),
-               area: String(o.Area), openingImprest: Number(o.Opening_Imprest) || 0,
+               area: String(o.Area), openingImprest: imprestAmountFor_(o, fmtDate_(new Date()).slice(0, 7)),
+               openingBalance: Number(o.Opening_Imprest) || 0,
                openingBankingDue: Number(o.Opening_Banking_Due) || 0, active: isTrue_(o.Active),
                expenseFrom: expenseFrom_(o) };
     });
@@ -750,7 +760,7 @@ function findById_(sheetName, idCol, id) {
     if (String(ids[i][0]) === id) {
       var row = sh.getRange(i + 2, 1, 1, h.length).getValues()[0];
       var o = { _row: i + 2 };
-      h.forEach(function (k, j) { o[k] = row[j] instanceof Date ? fmtDate_(row[j]) : row[j]; });
+      h.forEach(function (k, j) { o[k] = row[j] instanceof Date ? fmtDate_(row[j]) : unquote_(row[j]); });
       return o;
     }
   }
@@ -1049,6 +1059,12 @@ function editRecord_(d, user) {
       })[0];
       if (used) fail_('VALIDATION', 'Booklet voucher no. ' + patch.Booklet_No + ' is already used on ' + used.Voucher_ID + '.');
     }
+    if (patch.Date && t.slot.sheet === 'Daily_Cash') {
+      var taken = liveAll_('Daily_Cash').filter(function (r) {
+        return String(r.Outlet_ID) === String(rec.Outlet_ID) && String(r.Date) === patch.Date && String(r.Entry_ID) !== t.id;
+      })[0];
+      if (taken) fail_('VALIDATION', 'Daily cash for ' + patch.Date + ' is already saved for this outlet (' + taken.Entry_ID + ').');
+    }
     if (patch.Cash_Added_For_Banking !== undefined) patch.Cash_Collected = patch.Cash_Added_For_Banking;
     if (patch.Status === 'PAID' && rec.Status !== 'PAID') { if (!patch.Paid_On) patch.Paid_On = fmtDate_(new Date()); patch.Paid_By = user.Username; }
     if (t.slot.sheet === 'Due_Bills' && (patch.Status || rec.Status) !== 'PAID') {
@@ -1164,8 +1180,9 @@ function saveOutlet_(d, user) {
     var all = readAll_('Outlets');
     var clash = all.filter(function (o) { return String(o.Outlet_Code) === code && String(o.Outlet_ID) !== String(d.id || ''); })[0];
     if (clash) fail_('VALIDATION', 'Code ' + code + ' is already used by ' + clash.Outlet_Name + '.');
-    var fields = { Outlet_Code: code, Outlet_Name: name, Area: clean_(d.area),
-                   Opening_Imprest: Number(d.openingImprest) || 0, Active: d.active === false ? 'FALSE' : 'TRUE' };
+    var amount = Number(d.openingImprest) || 0;
+    if (amount < 0) fail_('VALIDATION', 'Imprest amount cannot be negative.');
+    var fields = { Outlet_Code: code, Outlet_Name: name, Area: clean_(d.area), Active: d.active === false ? 'FALSE' : 'TRUE' };
     if (d.openingBankingDue !== undefined) fields.Opening_Banking_Due = Number(d.openingBankingDue) || 0;
     if (d.expenseFrom !== undefined) {
       if (EXPENSE_FROM.indexOf(String(d.expenseFrom)) === -1) fail_('VALIDATION', 'Pick how this cafe pays expenses.');
@@ -1174,8 +1191,29 @@ function saveOutlet_(d, user) {
     if (d.id) {
       var cur = all.filter(function (o) { return String(o.Outlet_ID) === String(d.id); })[0];
       if (!cur) fail_('VALIDATION', 'Outlet not found.');
+      // A new imprest amount applies from this month on; earlier months and the balance stay as they were.
+      // An outlet with no imprest entries yet is still being set up: the amount is also its opening balance.
+      var month = fmtDate_(new Date()).slice(0, 7);
+      var used = liveAll_('Vouchers').concat(liveAll_('Imprest_Reimbursements'), liveAll_('Due_Bills'))
+        .some(function (r) { return String(r.Outlet_ID) === String(cur.Outlet_ID); });
+      if (!used) {
+        if (amount !== (Number(cur.Opening_Imprest) || 0)) fields.Opening_Imprest = amount;
+        if (String(cur.Imprest_Amount || '')) fields.Imprest_Amount = '';
+      } else if (amount !== imprestAmountFor_(cur, month)) {
+        if (headers_(sheet_('Outlets')).indexOf('Imprest_Amount') === -1)
+          fail_('VALIDATION', 'The Outlets sheet needs an Imprest_Amount column before the imprest amount can change. Run setup() once.');
+        var changes = imprestChanges_(cur).filter(function (c) { return String(c.from) < month; });
+        changes.push({ from: month, amount: amount });
+        fields.Imprest_Amount = JSON.stringify(changes);
+      }
+      // The balance the outlet started with: changing it moves every month, so only on purpose.
+      if (d.openingBalance !== undefined && d.openingBalance !== '') {
+        var bal = requireNumber_(d.openingBalance, 'Opening imprest balance');
+        if (bal !== (Number(cur.Opening_Imprest) || 0)) fields.Opening_Imprest = bal;
+      }
       updateRow_('Outlets', cur._row, fields);
     } else {
+      fields.Opening_Imprest = amount;     // a new outlet starts with its full float
       fields.Outlet_ID = 'OUT-' + randomString_(6).toUpperCase();
       fields.Created_At = nowStamp_();
       appendObj_('Outlets', fields);
@@ -1340,6 +1378,26 @@ function monthLabel_(m) { return MONTH_NAMES_[Number(m.slice(5, 7)) - 1] + ' ' +
  *   toReimburse = imprest amount (the fixed float, e.g. 20,000) − closing: what head office pays back to refill it
  * Vouchers paid another way (UPI etc.) are listed and counted by category, but do not touch the balance.
  */
+/**
+ * The imprest amount (fixed float) over time, kept as JSON text in Outlets.Imprest_Amount:
+ * [{"from":"2027-01","amount":25000}, …], oldest first. Before the first change it is Opening_Imprest,
+ * which is also the imprest balance the outlet started with. Raising the float therefore changes
+ * "to reimburse" from that month on, and never the balance or any earlier month.
+ */
+function imprestChanges_(outlet) {
+  var raw = String(outlet.Imprest_Amount || '');
+  if (!raw) return [];
+  var list = JSON.parse(raw);
+  if (!Array.isArray(list)) throw new Error('Outlets.Imprest_Amount of ' + outlet.Outlet_Code + ' is not a list: ' + raw);
+  return list;
+}
+
+function imprestAmountFor_(outlet, month) {
+  var amount = Number(outlet.Opening_Imprest) || 0;
+  imprestChanges_(outlet).forEach(function (c) { if (String(c.from) <= month) amount = Number(c.amount) || 0; });
+  return amount;
+}
+
 function imprestLedger_(outlet, month, data) {
   var id = String(outlet.Outlet_ID);
   var start = month + '-01', end = nextMonth_(month) + '-01';
@@ -1394,8 +1452,8 @@ function imprestLedger_(outlet, month, data) {
   return {
     outletId: id, outletName: String(outlet.Outlet_Name), outletCode: String(outlet.Outlet_Code),
     area: String(outlet.Area || ''), month: month, monthLabel: monthLabel_(month),
-    imprestAmount: round2_(Number(outlet.Opening_Imprest) || 0),
-    toReimburse: round2_((Number(outlet.Opening_Imprest) || 0) - bal),
+    imprestAmount: round2_(imprestAmountFor_(outlet, month)),
+    toReimburse: round2_(imprestAmountFor_(outlet, month) - bal),
     opening: round2_(opening), received: round2_(received), spent: round2_(spent),
     otherPaid: round2_(otherPaid), closing: round2_(bal), lines: lines, byCategory: byCategory,
     expenseFrom: expenseFrom_(outlet),
@@ -1564,7 +1622,7 @@ function writeImprestSheet_(book, L, company) {
 
   // Text first so Sheets never turns dates or "54460" into something else.
   sh.getRange(1, 1, rows.length, 2).setNumberFormat('@');
-  sh.getRange(1, 1, rows.length, W).setValues(rows);
+  sh.getRange(1, 1, rows.length, W).setValues(rows.map(function (r) { return r.map(cellText_); }));
   sh.getRange(1, 1).setFontWeight('bold').setFontSize(14);
   sh.getRange(2, 1, imprestOn ? 3 : 1, W).setFontWeight('bold');
   if (imprestOn) {

@@ -136,7 +136,13 @@
     return Math.min(30 * 60000, 15000 * Math.pow(2, Math.max(0, attempts - 1)));
   }
 
+  /** The logged-in user as the phone knows it: {id, name, username}, or null. */
+  function currentUser() {
+    return db.get('kv', 'boot').then(function (b) { return b && b.user ? b.user : null; });
+  }
+
   function enqueue(type, payload, photos) {
+    return currentUser().then(function (u) {
     var item = {
       clientId: payload.clientId,
       type: type,
@@ -147,9 +153,18 @@
       nextAttemptAt: 0,
       lastError: '',
       createdAt: payload.createdAt,
-      serverId: ''
+      serverId: '',
+      // Who saved it. On a shared phone it uploads only while this person is logged in, so it is
+      // never sent under (or refused for) the next person's login.
+      owner: u ? { id: String(u.id), name: String(u.name || u.username || '') } : null
     };
     return db.put('outbox', item).then(function () { return item; });
+    });
+  }
+
+  /** True when the item was saved by someone other than the logged-in user (older items have no owner). */
+  function otherOwner(item, user) {
+    return !!(item.owner && item.owner.id && (!user || String(user.id) !== item.owner.id));
   }
 
   function uploadOne(item) {
@@ -173,7 +188,7 @@
   function run(force) {
     if (running) return running;
     var job = function () {
-      var summary = { sent: 0, failed: 0, waiting: 0, authError: false, offline: false };
+      var summary = { sent: 0, failed: 0, waiting: 0, otherUser: 0, authError: false, offline: false };
       if (root.navigator && root.navigator.onLine === false) {
         return db.all('outbox').then(function (items) {
           summary.offline = true;
@@ -181,7 +196,13 @@
           return summary;
         });
       }
-      return db.all('outbox').then(function (items) {
+      var user = null;
+      return currentUser().then(function (u) { user = u; return db.all('outbox'); }).then(function (items) {
+        items = items.filter(function (i) {
+          if (i.status === 'done' || !otherOwner(i, user)) return true;
+          summary.otherUser++;
+          return false;
+        });
         items.sort(function (a, b) { return String(a.createdAt).localeCompare(String(b.createdAt)); });
         var now = Date.now();
         var due = items.filter(function (i) {
@@ -264,7 +285,7 @@
   root.OM = {
     db: db,
     api: { call: call, ApiError: ApiError, NetworkError: NetworkError },
-    sync: { enqueue: enqueue, run: run, prune: prune },
+    sync: { enqueue: enqueue, run: run, prune: prune, otherOwner: otherOwner },
     uuid: uuid
   };
 })(typeof self !== 'undefined' ? self : this);

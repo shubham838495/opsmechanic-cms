@@ -75,7 +75,7 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
 - **Imprest** (`imprestLedger_`):
   - Opening = the outlet's `Opening_Imprest` + earlier reimbursements − earlier imprest-paid vouchers.
   - Only vouchers whose `Payment_Mode` is in `IMPREST_PAYMENT_MODES` reduce the cash. UPI does not.
-  - To reimburse = imprest amount − closing.
+  - To reimburse = imprest amount − closing. The imprest amount for a month comes from `imprestAmountFor_`: `Opening_Imprest` until the first change, then the JSON list in `Outlets.Imprest_Amount` (`[{from: 'yyyy-MM', amount}]`). Changing the amount adds an entry from the current month on, so it never moves the balance or an earlier month. An outlet with no imprest entries yet is still being set up, so for it the amount also replaces `Opening_Imprest`.
 - **Banking due** (`bankingLedger_`): opening banking due + `Cash_Added_For_Banking` − `Cash_Expenses` − `Deposit` − reimbursements with mode `From cafe cash` (`CAFE_CASH_MODE`).
   - Due bills paid later with `Pay_Mode` exactly `Imprest Cash` leave the imprest on `Paid_On`.
 - **Platforms** (`bankingLedger_`): daily cash keeps per-platform sales as JSON in `Platform_Sales` (`platformSales_`). There are no payouts: only sales per day and per month. A café's platforms are its own `PLATFORM` Lists rows (`Outlet_ID` set) if it has any active ones, else the common rows (`platformsFor_` on the server, `platformsFor` in the app; keep them the same).
@@ -99,6 +99,8 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
 
 ## Gotchas
 
+- Every value written goes through `cellText_`, which puts an apostrophe before text starting with `=`, `+`, `-` or `@` so Sheets keeps it as text and never runs it as a formula. `unquote_` takes the apostrophe off again in `readAll_`, `findById_` and `findByClientId_`. Read rows through those functions, not with raw `getValues`.
+- Outbox entries record who saved them (`owner`). `OM.sync.run` uploads only the logged-in user's entries, so on a shared phone nothing is sent under the next person's login.
 - Sheets turns IDs like `54460` and dates into numbers or Dates unless the column is listed in `TEXT_COLUMNS`. `readAll_` and `fmtDate_` normalise dates to `yyyy-MM-dd` strings, and all date comparisons are string comparisons.
 - The app lets the browser compute "today" in local time (IST). On the server, `fmtDate_(new Date())` uses the script time zone.
 - Never commit `backend/Code.personal.gs` or any password.
