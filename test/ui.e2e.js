@@ -229,11 +229,13 @@ function pdfDays(oid, month) {
   const photos = (over) => ({ ok: true, data: Object.assign({ url: 'https://drive.google.com/x', name: 'p.pdf', photos: 60, skipped: 0, entries: 40, cached: false, data: PDF64, part: 1, nextOffset: null, totalEntries: 40 }, over) });
   {
     const asked = [];
-    let failOnce = true;
+    let failOnce = true, changed = false;
     const st = Object.assign({}, good, { photosPdf: async (d) => {
       asked.push(d); await wait(250);
+      if (d.offset && changed) return { ok: false, code: 'VALIDATION', error: 'The list changed. Make the PDF again from the first part.' };
       if (d.offset === 40 && failOnce) { failOnce = false; return { ok: false, code: 'VALIDATION', error: 'Drive is busy' }; }
-      return photos(!d.offset ? { nextOffset: 40, totalEntries: 95 } : d.offset === 40 ? { part: 2, nextOffset: 80, name: 'p2.pdf' } : { part: 3, entries: 15, name: 'p3.pdf' });
+      if (d.offset && d.listSig !== 'L1') return { ok: false, code: 'VALIDATION', error: 'no listSig' };
+      return photos(!d.offset ? { nextOffset: 40, totalEntries: 95, listSig: 'L1', skipped: 55, failed: 2 } : d.offset === 40 ? { part: 2, offset: 40, from: ymd(-1), to: T, nextOffset: 80, listSig: 'L1', name: 'p2.pdf' } : { part: 3, entries: 15, name: 'p3.pdf' });
     } });
     const { ctx, page } = await open(st);
     // A real voucher so Accounts has a list.
@@ -253,6 +255,8 @@ function pdfDays(oid, month) {
     await page.waitForSelector('text=All 3 parts are ready');
     await page.screenshot({ path: shots + '/ui-pdf-parts.png' });
     assert.deepStrictEqual(asked.map((d) => d.offset || 0), [0, 40, 40, 80]);
+    const parts = await page.innerText('.pdfv-list');
+    assert(parts.includes('2 photos could not be opened') && parts.includes(ymd(-1) + ' to ' + T) && !parts.includes('left out'), parts);
     await page.click('.pdfv [data-x]');
     assert.strictEqual(await page.evaluate(() => window.made), 3);
     await wait(10300);
@@ -270,6 +274,17 @@ function pdfDays(oid, month) {
     await wait(1000);
     assert.strictEqual(asked.length, 1, 'no part is made after Close');
 
+    // The list changed between parts: the server's words are shown, part 1 stays, and the button starts over.
+    asked.length = 0; changed = true;
+    await page.click('#accPics');
+    await page.waitForSelector('text=Make the PDF again from the first part.');
+    assert(await page.isVisible('.pdfv-part >> text=Open PDF'));
+    changed = false;
+    await page.click('[data-again]');
+    await page.waitForSelector('text=All 3 parts are ready');
+    assert.deepStrictEqual(asked.map((d) => d.offset || 0), [0, 40, 0, 40, 80]);
+    await page.click('.pdfv [data-x]');
+
     // Printed list: outlet name, never the company name.
     for (const [id, name] of [['ALL', 'All outlets'], [USN, 'Usha Nagar']]) {
       const h1 = await page.evaluate(async (oid) => {
@@ -286,8 +301,9 @@ function pdfDays(oid, month) {
   console.log('  ✓ multi-part PDF: parts, retry, double tap, close, no company name in print');
 
   {
-    let answer = photos({ nextOffset: undefined, skipped: 9 }), asked = [];
-    const st = Object.assign({}, good, { photosPdf: (d) => { asked.push(d); return answer; }, openPdf: (d) => { asked.push(d); return photos({ name: d.id }); } });
+    let gone = false, answer = photos({ nextOffset: undefined, skipped: 9 }), asked = [];
+    const st = Object.assign({}, good, { photosPdf: (d) => { asked.push(d); return answer; }, openPdf: (d) => { asked.push(d); return gone ? { ok: false, code: 'VALIDATION', error: 'This PDF was deleted from Drive.' } : photos({ name: d.id }); },
+      pdfDays: (d) => { const r = pdfDays(d.outletId, d.month); if (gone) { r.days.forEach((x) => { x.pdfId = ''; }); r.pdfs.forEach((x) => { x.canOpen = false; }); } return { ok: true, data: r }; } });
     const { ctx, page, n } = await open(st, { userAgent: 'Mozilla/5.0 (Linux; Android 11) Chrome/120 Mobile' });
     await page.goto(APP + '/#/pdfs');
     await page.waitForSelector(`[data-day="${M}-09"]`);
@@ -306,6 +322,17 @@ function pdfDays(oid, month) {
     await page.waitForSelector('.pdfv >> text=PDF ready');
     assert.strictEqual(asked.pop().id, 'big2');
     await page.click('.pdfv [data-x]');
+    // Deleted in Drive: say so and ask the calendar again; days and PDFs that cannot be opened have no Open button.
+    gone = true;
+    const asks = n('pdfDays').length;
+    await page.click('.cal-list [data-open="big1"]');
+    await page.waitForSelector('#toast >> text=This PDF was deleted from Drive.');
+    await page.waitForFunction(() => !document.querySelector('.cal-list [data-open]'));
+    assert.strictEqual(n('pdfDays').length, asks + 1);
+    await page.click(`[data-day="${M}-05"]`);
+    await page.waitForSelector('text=PDF made, entries changed since');
+    assert.strictEqual(await page.locator('.cal-sheet [data-open]').count(), 0);
+    await page.click('.cal-sheet [data-x]');
     // All pending: 5–6 and 9–11 (day 10 has no entries), nothing kept on the phone.
     asked = []; answer = photos();
     await page.click('#pdfAll');

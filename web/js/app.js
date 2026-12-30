@@ -476,8 +476,10 @@
       if (opts.after) opts.after();
     }
     function infoOf(r) {
-      return r.photos + ' photos · ' + r.entries + ' entries' + (r.cached ? ' · instant (already made)' : '') +
-        (r.skipped && !r.nextOffset ? ' · ' + r.skipped + ' left out' + (r.nextOffset === undefined ? ' (max 120 — pick fewer days)' : '') : '');
+      var isPart = r.from && r.to && (r.nextOffset || r.offset);   // a part covers only some of the dates asked for
+      return (isPart ? r.from + (r.to !== r.from ? ' to ' + r.to : '') + ' · ' : '') + r.photos + ' photos · ' + r.entries + ' entries' + (r.cached ? ' · instant (already made)' : '') +
+        (Number(r.failed) > 0 ? ' · ' + r.failed + (Number(r.failed) === 1 ? ' photo' : ' photos') + ' could not be opened' : '') +
+        (r.skipped && r.nextOffset === undefined ? ' · ' + r.skipped + ' left out (max 120 — pick fewer days)' : '');
     }
     /** Buttons for one finished file. Phones (Android Chrome) cannot draw a PDF inside a page, so there Open saves and opens it. */
     function buttons(p) {
@@ -499,6 +501,7 @@
     }
     var api = {
       closed: function () { return closed; },
+      close: close,
       step: function (text) { label = text; t0 = Date.now(); tick(); },
       part: function (r, name) {
         if (closed) return;
@@ -529,12 +532,12 @@
         if (closed) { toast('PDF ready — saved in Drive → Exports'); return; }
         api.part(r); api.finish();
       },
-      fail: function (e, retry) {
+      fail: function (e, retry, retryText) {
         var auth = e instanceof OM.api.ApiError && e.code === 'AUTH';
         if (closed || auth || list.hidden) { close(); apiError(e); return; }
         stop();   // some parts are ready: keep them and offer the rest again
         list.insertAdjacentHTML('beforeend', '<div class="banner bad" data-err role="alert">' + esc(e.message || String(e)) +
-          (retry ? '<button type="button" class="btn light" data-again>↻ Try the rest again</button>' : '') + '</div>');
+          (retry ? '<button type="button" class="btn light" data-again>↻ ' + esc(retryText || 'Try the rest again') + '</button>' : '') + '</div>');
         var b = list.querySelector('[data-again]');
         if (b) b.onclick = function () {
           list.querySelector('[data-err]').remove();
@@ -574,7 +577,7 @@
       return;
     }
     job = pdfJobs[sig] = { view: pdfProgress(title, opts) };
-    var keep = opts.keep !== false, at = 0, offset = 0, part = 1, made = [];
+    var keep = opts.keep !== false, at = 0, offset = 0, part = 1, listSig = '', made = [];
     function name() {
       var multi = part > 1 || made.some(function (m) { return m.at === at && m.more; });
       return keep ? (multi ? 'Part ' + part : '') : steps[at].label + (multi ? ' · part ' + part : '');
@@ -593,7 +596,7 @@
       if (job.view.closed()) { end(); return; }
       job.view.step(stepText());
       var req = Object.assign({}, steps[at].req);
-      if (offset) req.offset = offset;
+      if (offset) { req.offset = offset; if (listSig) req.listSig = listSig; }   // listSig: the server refuses a part of a list that changed
       if (!keep) req.noData = true;   // the files are not shown now: a server that knows this flag sends no bytes
       OM.api.call('photosPdf', req, { timeoutMs: 330000 }).then(function (r) {
         markDirty();   // the PDF record and the dashboard count of pending days are out of date now
@@ -601,23 +604,27 @@
         var label = more && keep && part === 1 ? 'Part 1' : name();
         var closed = job.view.closed();
         if (keep) job.view.part(r, label); else job.view.note(label, r);
-        made.push({ at: at, more: !!more, name: label, r: { photos: r.photos, entries: r.entries, cached: r.cached, skipped: r.skipped, nextOffset: r.nextOffset } });
+        made.push({ at: at, more: !!more, name: label, r: { photos: r.photos, entries: r.entries, cached: r.cached, skipped: r.skipped, failed: r.failed,
+          offset: r.offset, from: r.from, to: r.to, nextOffset: r.nextOffset } });
         r.data = null;
-        if (more) { offset = more; part++; } else { at++; offset = 0; part = 1; }
+        if (more) { offset = more; part++; listSig = r.listSig || listSig; } else { at++; offset = 0; part = 1; listSig = ''; }
         if (closed) { end(); toast(at < steps.length ? 'Stopped. What was made is in PDF record.' : 'PDF ready — see PDF record'); if (opts.after) opts.after(); return; }
         if (at < steps.length) return next();
         end();
         job.view.finish(keep ? 'All ' + made.length + ' parts are ready. Open or share each one.' : 'Done. Open them from the list in PDF record.');
       }).catch(function (e) {
         end();
-        job.view.fail(e, function () { pdfJobs[sig] = job; next(); });
+        // The list changed between two parts: the same offset would be refused again and again, so start over.
+        if (offset && /first part/i.test(e.message || '')) {
+          job.view.fail(e, function () { job.view.close(); pdfProgress.make(title, steps.slice(at), opts); }, 'Make again from the first part');
+        } else job.view.fail(e, function () { pdfJobs[sig] = job; next(); });
       });
     }
     next();
   };
 
   /** Shows a PDF made earlier (id from the PDF record). */
-  pdfProgress.open = function (id, title) {
+  pdfProgress.open = function (id, title, onRefused) {
     if (pdfJobs[id]) return;
     pdfJobs[id] = true;
     var v = pdfProgress(title, { wait: 'Getting the saved PDF from Drive.' });
@@ -627,7 +634,11 @@
       if (v.closed()) return;
       r.cached = false;   // "instant (already made)" says nothing here
       v.done(r);
-    }).catch(function (e) { delete pdfJobs[id]; if (!v.closed()) v.fail(e); });
+    }).catch(function (e) {
+      delete pdfJobs[id];
+      if (!v.closed()) v.fail(e);
+      if (e instanceof OM.api.ApiError && e.code !== 'AUTH') { markDirty(); if (onRefused) onRefused(); }   // e.g. the file was deleted in Drive
+    });
   };
 
   function bindAddPhoto(scope, after) {

@@ -9,7 +9,7 @@
   // Every state has its own sign and word, so nothing depends on colour alone.
   var STATES = {
     made: { ic: '✓', name: 'Made', text: 'PDF made' },
-    changed: { ic: '!', name: 'Changed since', text: 'Entries changed after the PDF was made' },
+    changed: { ic: '!', name: 'Changed since', text: 'PDF made, entries changed since' },
     partial: { ic: '◐', name: 'Part made', text: 'Only some of this day’s entries are in a PDF' },
     none: { ic: '○', name: 'Not made', text: 'No PDF yet' }
   };
@@ -145,7 +145,7 @@
           return '<div class="item"><div class="main"><b>' + esc(p.from && p.to ? range(p.from, p.to) : p.name) + (Number(p.part) > 1 || hasSibling(pdfs, p) ? ' · Part ' + esc(p.part || 1) : '') + '</b>' +
             '<div class="sub">' + (Number(p.entries) >= 0 && p.entries !== '' ? many2(Number(p.entries)) + ' · ' + many(Number(p.photos) || 0, 'photo') : '') + (f ? ' · ' + esc(f) : '') + '</div>' +
             '<div class="sub">' + esc((p.by ? p.by + ', ' : '') + when(p.createdAt)) + '</div></div>' +
-            '<button type="button" class="btn sm light" data-open="' + esc(p.id) + '" aria-label="Open PDF ' + esc(p.from && p.to ? range(p.from, p.to) : p.name) + '">Open</button></div>';
+            (canOpen(p) ? '<button type="button" class="btn sm light" data-open="' + esc(p.id) + '" aria-label="Open PDF ' + esc(p.from && p.to ? range(p.from, p.to) : p.name) + '">Open</button>' : '') + '</div>';
         }).join('') : '<p class="muted">None for this month yet.</p>') +
         (pdfs.length > shown.length ? '<button type="button" class="btn light" id="pdfMore">Show all ' + pdfs.length + '</button>' : '') + '</div>' +
         ui.freshNote(d.fetchedAt, stale, offline);
@@ -168,14 +168,14 @@
       ui.toast('This needs internet. Try again when you are online.', true);
       return false;
     }
-    function openPdf(id, title) { if (online()) ui.pdfProgress.open(id, title); }
+    function openPdf(id, title) { if (online()) ui.pdfProgress.open(id, title, refresh); }
 
     /** Bottom sheet for one day. */
     function sheet(x, pdfs, from) {
       if (!x || document.querySelector('.cal-sheet')) return;
       var st = stateOf(x), title = longDay(x.date);
       var mine = pdfs.filter(function (p) { return String(p.id) === String(x.pdfId); })[0];
-      var files = !x.pdfId ? [] : !mine ? [{ id: x.pdfId }] : pdfs.filter(function (p) { return p === mine || sibling(p, mine); })
+      var files = !x.pdfId ? [] : !mine ? [{ id: x.pdfId }] : pdfs.filter(function (p) { return canOpen(p) && (p === mine || sibling(p, mine)); })
         .sort(function (a, b) { return (Number(a.part) || 1) - (Number(b.part) || 1); });
       var make = st === 'none' ? 'Make PDF for this day' : st === 'partial' ? 'Make PDF for this day' : 'Make again';
       var openFirst = st === 'made' && files.length;
@@ -191,7 +191,7 @@
         '<div class="stat"><span>Entries</span><b>' + (Number(x.entries) || 0) + '</b></div>' +
         '<div class="stat"><span>Amount</span><b>' + ui.inr(x.amount) + '</b></div>' +
         '<div class="stat"><span>Photos</span><b>' + (Number(x.photos) || 0) + '</b></div>' +
-        (Number(x.missing) ? '<div class="stat"><span>Without a photo</span><b class="cal-miss">' + Number(x.missing) + '</b></div>' : '') +
+        (Number(x.missing) ? '<div class="stat"><span>Entries without a photo</span><b class="cal-miss">' + Number(x.missing) + '</b></div>' : '') +
         '<div class="cal-act">' + (openFirst ? openBtns + makeBtn : makeBtn + openBtns) + '<button type="button" class="btn light" data-x>Close</button></div></div>';
       document.body.appendChild(ov);
       function close() {
@@ -217,6 +217,7 @@
     return load();
   }
 
+  function canOpen(p) { return !!p.id && p.canOpen !== false; }
   /** Two parts of the same PDF: same dates and filters, different part number. */
   function sibling(a, b) {
     return a.from === b.from && a.to === b.to && JSON.stringify(a.filters || '') === JSON.stringify(b.filters || '') && (Number(a.part) || 1) !== (Number(b.part) || 1);
