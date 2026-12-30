@@ -316,7 +316,7 @@ ok('photos PDF: one file with the photos of the filtered entries, saved in Drive
   const r = g.post({ action: 'photosPdf', token: A(), data: { outletId: 'ALL', from: yesterday, to: today, vendor: 'late bill', group: 'vendor' } });
   assert(r.ok, JSON.stringify(r));
   assert(r.data.photos >= 2, 'voucher + added bill photo');
-  const f = g.__state.files.find((x) => /^Photos vendor/.test(x.name));
+  const f = g.__state.files.find((x) => / vendor wise filtered\.pdf$/.test(x.name));
   assert(f && /Exports/.test(f.path), f && f.path);
   assert(/data:image\/jpeg;base64,/.test(f.blob.html) && /Late Bill Co/.test(f.blob.html));
   assert.strictEqual(g.post({ action: 'photosPdf', token: A(), data: { outletId: 'ALL', from: today, to: today, vendor: 'zzz-none' } }).code, 'VALIDATION');
@@ -689,6 +689,337 @@ ok('payment and imprest-received modes: only known ones, kept in their usual spe
   assert.strictEqual(g.readAll_('Due_Bills').find((x) => x.Bill_ID === b.data.id).Pay_Mode, 'Imprest Cash');
   assert(edit('dueBill', b.data.id, { Pay_Mode: 'cheque' }).ok);
   assert.strictEqual(g.readAll_('Due_Bills').find((x) => x.Bill_ID === b.data.id).Pay_Mode, 'Cheque');
+});
+
+// ───────────── PDF of photos: layout, parts, PDF_Log ─────────────
+
+/** A JPEG header with this pixel size (no picture data), with an APP1 block that contains a fake SOF marker. */
+function jpeg(w, h, extra) {
+  const app = Buffer.concat([Buffer.from([0xff, 0xe1, 0x00, 0x0c]), Buffer.from([0xff, 0xc0, 0, 17, 8, 0, 9, 0, 9, 3])]);
+  const sof = Buffer.from([0xff, 0xff, 0xc2, 0, 17, 8, h >> 8, h & 255, w >> 8, w & 255, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1]);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), app, sof, Buffer.from([0xff, 0xda, 0, 2]), Buffer.alloc(extra || 0), Buffer.from([0xff, 0xd9])]);
+}
+const pic = (w, h, extra) => ({ data: jpeg(w, h, extra).toString('base64'), mime: 'image/jpeg' });
+
+/** A fresh server with 2 outlets, for the PDF checks. */
+function pdfServer() {
+  const s = createContext({ codePath: path.join(__dirname, '../backend/Code.gs'), seed });
+  const pass1 = /password: (\S+)/.exec(s.setup())[1];
+  const tok = (u, p) => s.post({ action: 'login', data: { username: u, password: p } }).data.token;
+  const x = { s, admin: tok('admin', pass1), usnStaff: tok('ushanagar', '1234'), nplStaff: tok('newpalasia', '1234') };
+  s.readAll_('Outlets').forEach((o) => { x[String(o.Outlet_Code).toLowerCase()] = String(o.Outlet_ID); });
+  x.call = (action, data, token) => s.post({ action, token: token || x.admin, data });
+  x.good = (action, data, token) => { const r = x.call(action, data, token); assert(r.ok, action + ' ' + JSON.stringify(r)); return r.data; };
+  let n = 0;
+  x.voucher = (outletId, date, more) => x.good('submitVoucher', Object.assign({ clientId: 'pdf-vch-' + (++n), outletId, date, vendor: 'Dairy', category: 'Milk',
+    amount: 100, paymentMode: 'UPI', photos: { voucher: pic(1200, 1600), bill: pic(1200, 1600) } }, more)).id;
+  x.bill = (outletId, date, more) => x.good('submitDueBill', Object.assign({ clientId: 'pdf-due-' + (++n), outletId, date, vendor: 'Gas', amount: 50 }, more)).id;
+  x.files = () => s.__state.files.filter((f) => /Exports/.test(f.path));
+  x.html = (r) => s.__state.files.find((f) => f.getUrl() === r.url).blob.html;
+  x.day = (outletId, date, token) => x.good('pdfDays', { outletId, month: date.slice(0, 7) }, token).days.find((d) => d.date === date);
+  x.edit = (id, changes) => x.good('editRecord', { kind: /^VCH/.test(id) ? 'voucher' : 'dueBill', id, reason: 'fix', changes });
+  return x;
+}
+/** Entry ids in the order they are printed (an entry is named once). */
+const printed = (html) => html.match(/(?:VCH|DUE)-[A-Z]+-\d{6}-\d{3}/g) || [];
+/** The page blocks of a PDF: everything between two page breaks. */
+const pages = (html) => html.split('page-break-before:always');
+
+ok('photo size: JPEG and PNG header with signed bytes, padding and other blocks before it', () => {
+  const signed = (b) => Array.from(b).map((v) => (v > 127 ? v - 256 : v));
+  const size = (b) => { const r = g.imageSize_(signed(b)); return r && [r.w, r.h].join('x'); };
+  assert.strictEqual(size(jpeg(1200, 1600)), '1200x1600');
+  assert.strictEqual(size(jpeg(4000, 180)), '4000x180');
+  const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10, 26, 10, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 3, 0xe8, 0, 0, 0xff, 0xf0, 8, 6]);
+  assert.strictEqual(size(png), '1000x65520');
+  [Buffer.from([0xff, 0xd8, 0xff, 0xd9]), Buffer.from([]), Buffer.from('hello world, not a photo'), jpeg(0, 100), jpeg(900, 900).slice(0, 16),
+    Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1])].forEach((b) => assert.strictEqual(size(b), null));
+});
+
+ok('photo layout: portraits side by side, landscapes stacked, always the right shape and inside the page', () => {
+  const P = { w: 1200, h: 1600 }, L = { w: 1600, h: 1200 }, T = { w: 500, h: 1600 };
+  assert.strictEqual(g.pdfArrange_([P, P], 590, 700).side, true);
+  assert.strictEqual(g.pdfArrange_([T, T], 590, 700).side, true);
+  assert.strictEqual(g.pdfArrange_([L, L], 590, 700).side, false);
+  [[P], [L], [T], [null], [P, P], [L, L], [P, L], [T, L], [P, null], [{ w: 9000, h: 40 }, { w: 40, h: 9000 }]].forEach((dims) => {
+    const a = g.pdfArrange_(dims, 590, 700), h = a.sizes.map((s) => s.h + g.PDF_CAPTION_H), w = a.sizes.map((s) => s.w);
+    assert((a.side ? Math.max(...h) : h.reduce((x, y) => x + y, 0)) <= 700 && (a.side ? w[0] + w[1] : Math.max(...w)) <= 590, JSON.stringify([dims, a]));
+    dims.forEach((d, i) => { if (d && a.sizes[i].w > 20 && a.sizes[i].h > 20) assert(Math.abs(a.sizes[i].w / a.sizes[i].h / (d.w / d.h) - 1) < 0.05); });
+  });
+});
+
+ok('PDF: outlet name instead of the company name, voucher + bill on one page, no-photo entries in a table', () => {
+  const x = pdfServer();
+  x.good('saveSettings', { Company_Name: 'Ops Mechanic' });
+  const a = x.voucher(x.usn, today, { bookletNo: '5446', refNo: 'R-9', description: '20 L milk <b>', vendor: 'Sanchi & Co' });
+  const b = x.voucher(x.usn, today, { photos: { voucher: pic(1600, 1200) } });
+  const c = x.bill(x.usn, today);
+  const r = x.good('photosPdf', { outletId: x.usn, from: yesterday, to: today });
+  const html = x.html(r), pg = pages(html);
+  assert(!/ops ?mechanic|outlet cms/i.test(html + r.name), 'company name must not be there');
+  assert.strictEqual(r.name, 'Usha Nagar (USN) ' + yesterday + ' to ' + today + '.pdf');
+  assert.strictEqual(pg.length, 3, 'two entries with photos + one table');
+  assert(pg[0].includes('<div class="title">Usha Nagar</div>') && pg[0].includes('3 entries · Total ₹250.00'));
+  assert(pg[0].includes(a) && (pg[0].match(/<img /g) || []).length === 2 && />Voucher<\/div>/.test(pg[0]) && />Bill<\/div>/.test(pg[0]));
+  assert(/Booklet no\. 5446/.test(pg[0]) && /Sanchi &amp; Co/.test(pg[0]) && /20 L milk &lt;b&gt;/.test(pg[0]) && /₹100\.00/.test(pg[0]));
+  assert(pg[1].includes(b) && (pg[1].match(/<img /g) || []).length === 1 && pg[1].includes('<div class="outlet">Usha Nagar</div>'));
+  assert(pg[2].includes(c) && /No photo attached/.test(pg[2]) && !/<img /.test(pg[2]));
+  assert(/<img width="\d+" height="\d+"/.test(pg[0]) && !/max-height|flex|grid/.test(html));
+  assert.deepStrictEqual([r.photos, r.entries, r.skipped, r.failed, r.part, r.offset, r.nextOffset, r.totalEntries, r.from, r.to, r.cached],
+    [3, 3, 0, 0, 1, 0, null, 3, today, today, false]);
+  assert(r.data && r.id && r.listSig);
+});
+
+ok('PDF of several outlets: each page headed by its own outlet; staff only get their own', () => {
+  const x = pdfServer();
+  const a = x.voucher(x.usn, today), b = x.voucher(x.npl, today);
+  const r = x.good('photosPdf', { outletId: 'ALL', from: today, to: today });
+  const pg = pages(x.html(r));
+  assert(pg[0].includes('<div class="title">New Palasia, Usha Nagar</div>') && /^New Palasia, Usha Nagar /.test(r.name), r.name);
+  const of = (id) => pg.find((p) => p.includes(id));
+  assert(of(a).includes('<div class="outlet">Usha Nagar</div>') && of(b).includes('<div class="outlet">New Palasia</div>'));
+  const mine = x.good('photosPdf', { outletId: 'ALL', from: today, to: today }, x.nplStaff);
+  assert.deepStrictEqual(printed(x.html(mine)), [b]);
+  assert(/^New Palasia \(NPL\)/.test(mine.name));
+  ['Third', 'Fourth'].forEach((name, i) => {
+    const o = x.good('saveOutlet', { name, code: 'XT' + i, area: 'Indore' }).outlets.find((q) => q.name === name);
+    x.voucher(o.id, today);
+  });
+  assert(x.html(x.good('photosPdf', { outletId: 'ALL', from: today, to: today })).includes('<div class="title">All outlets</div>'));
+});
+
+ok('PDF: a photo stored as PDF is linked, a missing photo is said to be missing and tried again later', () => {
+  const x = pdfServer();
+  const a = x.voucher(x.usn, today, { photos: { voucher: pic(1200, 1600), bill: { data: Buffer.from('%PDF-1.4').toString('base64'), mime: 'application/pdf' } } });
+  const b = x.voucher(x.usn, today);
+  const url = x.s.readAll_('Vouchers').find((v) => v.Voucher_ID === b).Bill_Photo_URL;
+  const lost = x.s.__state.files.findIndex((f) => f.getUrl() === url), file = x.s.__state.files.splice(lost, 1)[0];
+  const q = { outletId: x.usn, from: today, to: today };
+  const r = x.good('photosPdf', q), pg = pages(x.html(r));
+  assert(pg[0].includes(a) && /this is a PDF file/.test(pg[0]) && /<a href="https:\/\/drive/.test(pg[0]) && pg[0].match(/<img /g).length === 1);
+  assert(/could not be opened/.test(pg[1]) && pg[1].match(/<img /g).length === 1);
+  assert.deepStrictEqual([r.photos, r.failed], [2, 1]);
+  assert(x.good('photosPdf', q).cached, 'a double tap still gets the same one');
+  x.s.__state.files.push(file);
+  const log = x.s.readAll_('PDF_Log')[0];
+  x.s.updateRow_('PDF_Log', log._row, { Created_At: yesterday + ' 10:00:00' });
+  const again = x.good('photosPdf', q);
+  assert(!again.cached && again.photos === 3 && again.failed === 0);
+});
+
+ok('PDF parts: every entry exactly once, a day is kept in one part, old apps are told what is left out', () => {
+  const x = pdfServer();
+  const d = (n) => x.s.fmtDate_(new Date(Date.now() - n * 86400000));
+  [[4, 2], [3, 2], [2, 3], [1, 1]].forEach(([ago, k]) => { for (let i = 0; i < k; i++) x.voucher(x.usn, d(ago)); });
+  x.bill(x.usn, d(4)); x.bill(x.usn, d(0));
+  x.s.PDF_MAX_PHOTOS = 8;
+  const all = x.good('accounts', { outletId: x.usn, from: d(4), to: today }).rows.map((r) => r.id);
+  ['date', 'vendor', 'voucher'].forEach((group) => {
+    const seen = [], got = [];
+    let offset = 0, listSig;
+    do {
+      const r = x.good('photosPdf', { outletId: x.usn, from: d(4), to: today, group, offset, listSig });
+      seen.push(...printed(x.html(r))); got.push(r);
+      assert.strictEqual(r.entries, printed(x.html(r)).length);
+      assert(r.photos <= 8 && r.totalEntries === all.length && r.offset === offset && r.part === got.length);
+      assert(new RegExp(' part ' + r.part + '\\.pdf$').test(r.name), r.name);
+      assert.strictEqual(r.skipped > 0, r.nextOffset !== null);
+      offset = r.nextOffset; listSig = r.listSig;
+    } while (offset !== null && got.length < 20);
+    assert.deepStrictEqual(seen.slice().sort(), all.slice().sort(), group);
+    if (group === 'date') {
+      assert.deepStrictEqual(got.map((r) => [r.from, r.to]), [[d(4), d(3)], [d(2), today]]);
+      assert.strictEqual(got[0].skipped, 8);
+    }
+    const again = x.good('photosPdf', { outletId: x.usn, from: d(4), to: today, group, offset: got[1].offset });
+    assert(again.cached && again.id === got[1].id && again.nextOffset === got[1].nextOffset && again.part === 2);
+  });
+  const q = { outletId: x.usn, from: d(4), to: today };
+  assert.strictEqual(x.call('photosPdf', Object.assign({ offset: 99 }, q)).code, 'VALIDATION');
+  assert.strictEqual(x.call('photosPdf', Object.assign({ offset: -1 }, q)).code, 'VALIDATION');
+  const first = x.good('photosPdf', q);
+  x.voucher(x.usn, d(4));
+  assert.strictEqual(x.call('photosPdf', Object.assign({ offset: first.nextOffset, listSig: first.listSig }, q)).code, 'VALIDATION', 'list changed between parts');
+});
+
+ok('PDF parts: also cut by size and by time, never without progress; only no-photo entries left are not hidden', () => {
+  const x = pdfServer();
+  for (let i = 0; i < 3; i++) x.voucher(x.usn, today, { photos: { voucher: pic(1200, 1600, 3000), bill: pic(1200, 1600, 3000) } });
+  const q = { outletId: x.usn, from: today, to: today };
+  const limit = x.s.PDF_MAX_BYTES;
+  x.s.PDF_MAX_BYTES = 1000;   // smaller than one entry
+  assert.deepStrictEqual([0, 1, 2].map((offset) => x.good('photosPdf', Object.assign({ offset }, q))).map((r) => [r.entries, r.nextOffset, r.photos]), [[1, 1, 2], [1, 2, 2], [1, null, 2]]);
+  x.s.PDF_MAX_BYTES = limit;
+  x.s.PDF_COLLECT_MS = -1;
+  x.bill(x.usn, today);       // DUE… sorts before VCH…, so the first part has no photo at all
+  const r = x.good('photosPdf', q);
+  assert.deepStrictEqual([r.entries, r.nextOffset, r.photos, r.skipped], [1, 1, 0, 6]);
+  x.s.PDF_COLLECT_MS = 240000;
+  x.s.PDF_MAX_ENTRIES = 1;
+  const y = pdfServer();
+  y.s.PDF_MAX_ENTRIES = 1;
+  y.bill(y.usn, today); y.bill(y.usn, today);
+  assert.strictEqual(y.good('photosPdf', { outletId: y.usn, from: today, to: today }).skipped, 1);
+});
+
+ok('PDF days: none → made → changed → made; partial with a filter; cancelled lists do not count', () => {
+  const x = pdfServer();
+  const a = x.voucher(x.usn, today), c = x.bill(x.usn, today);
+  x.voucher(x.usn, yesterday); x.voucher(x.npl, today);
+  const make = (more) => x.good('photosPdf', Object.assign({ outletId: x.usn, from: today, to: today }, more));
+  const state = () => x.day(x.usn, today).state;
+  assert.deepStrictEqual(x.day(x.usn, today), { date: today, entries: 2, photos: 2, missing: 1, amount: 150, state: 'none', pdfId: '' });
+  const p = make({ type: 'vouchers' });
+  assert.deepStrictEqual([state(), x.day(x.usn, today).pdfId], ['partial', p.id]);
+  const full = make();
+  assert.deepStrictEqual([state(), x.day(x.usn, today).pdfId], ['made', full.id]);
+  assert.strictEqual(x.day(x.usn, yesterday).state, 'none');
+  assert.strictEqual(x.day(x.npl, today).state, 'none', 'another outlet is not touched');
+  x.edit(a, { Amount_INR: 120 });
+  assert.deepStrictEqual([state(), x.day(x.usn, today).pdfId], ['changed', full.id]);
+  x.edit(a, { Amount_INR: 100 });
+  assert.strictEqual(state(), 'made', 'corrected back = the PDF is right again');
+  x.good('attachPhoto', { recordType: 'dueBill', recordId: c, kind: 'bill', photos: { bill: pic(800, 600) } });
+  assert.strictEqual(state(), 'changed', 'photo added');
+  make(); assert.strictEqual(state(), 'made');
+  const extra = x.voucher(x.usn, today);
+  assert.strictEqual(state(), 'changed', 'entry added');
+  make(); assert.strictEqual(state(), 'made');
+  x.good('cancelRecord', { kind: 'voucher', id: extra, reason: 'twice' });
+  assert.strictEqual(state(), 'made', 'the PDF made before that entry is exactly right again');
+  x.good('cancelRecord', { kind: 'voucher', id: a, reason: 'wrong' });
+  assert.strictEqual(state(), 'changed', 'entry cancelled');
+  make(); assert.strictEqual(state(), 'made');
+  // A list of cancelled entries never makes a day "made".
+  const only = x.voucher(x.npl, yesterday);
+  x.good('cancelRecord', { kind: 'voucher', id: only, reason: 'wrong' });
+  const cl = x.good('photosPdf', { outletId: x.npl, from: yesterday, to: yesterday, status: 'cancelled' });
+  assert(/CANCELLED/.test(cl.name));
+  assert.strictEqual(x.day(x.npl, yesterday), undefined, 'a day with only cancelled entries is not listed');
+  x.voucher(x.npl, yesterday);
+  assert.strictEqual(x.day(x.npl, yesterday).state, 'none');
+  // A PDF of all outlets counts for each of them.
+  const both = x.good('photosPdf', { outletId: 'ALL', from: yesterday, to: today });
+  assert.deepStrictEqual([x.day(x.npl, today).state, x.day(x.npl, today).pdfId, x.day(x.npl, yesterday).state], ['made', both.id, 'made']);
+  assert.strictEqual(x.s.readAll_('PDF_Log').filter((l) => l.PDF_ID === both.id).length, 2);
+  const month = x.good('pdfDays', { outletId: x.usn, month: today.slice(0, 7) });
+  assert.deepStrictEqual([month.outletId, month.outletName, month.pdfs[0].id], [x.usn, 'Usha Nagar', both.id]);
+  assert.deepStrictEqual(month.pdfs[month.pdfs.length - 1], { id: p.id, createdAt: month.pdfs[month.pdfs.length - 1].createdAt, by: 'Owner (admin)', from: today, to: today,
+    filters: { type: 'vouchers', status: 'all', vendor: '', q: '', group: 'date' }, entries: 1, photos: 2, part: 1, name: p.name, canOpen: true });
+});
+
+ok('PDF days: a day cut over two parts is made only when all parts exist; parts of different lists do not mix', () => {
+  const x = pdfServer();
+  for (let i = 0; i < 5; i++) x.voucher(x.usn, today);
+  x.s.PDF_MAX_PHOTOS = 4;
+  const q = { outletId: x.usn, from: today, to: today };
+  const at = (offset, more) => x.good('photosPdf', Object.assign({ offset }, q, more));
+  assert.strictEqual(at(0).nextOffset, 2);
+  assert.strictEqual(x.day(x.usn, today).state, 'partial');
+  at(4);
+  assert.strictEqual(x.day(x.usn, today).state, 'partial', 'the middle part is missing');
+  at(2, { vendor: 'dairy' });
+  assert.strictEqual(x.day(x.usn, today).state, 'partial', 'a part of another list does not fill the gap');
+  const mid = at(2);
+  assert.deepStrictEqual([x.day(x.usn, today).state, mid.part, x.day(x.usn, today).pdfId], ['made', 2, mid.id]);
+  x.voucher(x.usn, today);
+  assert.strictEqual(x.day(x.usn, today).state, 'changed');
+});
+
+ok('PDF days / openPdf: only for outlets the user can see, one outlet at a time', () => {
+  const x = pdfServer();
+  x.voucher(x.usn, today); x.voucher(x.npl, today);
+  const both = x.good('photosPdf', { outletId: 'ALL', from: today, to: today });
+  const own = x.good('photosPdf', { outletId: x.usn, from: today, to: today }, x.usnStaff);
+  const m = today.slice(0, 7);
+  assert.strictEqual(x.call('pdfDays', { outletId: x.npl, month: m }, x.usnStaff).code, 'FORBIDDEN');
+  ['ALL', '', 'nope'].forEach((outletId) => assert.strictEqual(x.call('pdfDays', { outletId, month: m }).code, 'VALIDATION'));
+  assert.strictEqual(x.call('pdfDays', { outletId: x.usn, month: '2026-13' }).code, 'VALIDATION');
+  assert.deepStrictEqual(x.good('pdfDays', { outletId: x.usn, month: '2099-01' }).days, []);
+  assert.strictEqual(x.call('openPdf', { id: both.id }, x.usnStaff).code, 'FORBIDDEN');
+  assert.strictEqual(x.call('openPdf', { id: 'PDF-none' }).code, 'VALIDATION');
+  assert.strictEqual(x.call('openPdf', {}).code, 'VALIDATION');
+  const o = x.good('openPdf', { id: own.id }, x.usnStaff);
+  assert.deepStrictEqual(Object.assign({}, o, { cached: false }), own, 'same shape and content as photosPdf');
+  // Staff see that the day is made, but are given only a PDF they can open.
+  x.s.readAll_('PDF_Log').filter((l) => l.PDF_ID === own.id).forEach((l) => x.s.updateRow_('PDF_Log', l._row, { Status_Skipped: 'FILE_DELETED' }));
+  const day = x.day(x.usn, today, x.usnStaff);
+  assert.deepStrictEqual([day.state, day.pdfId], ['made', '']);
+  assert.strictEqual(x.good('pdfDays', { outletId: x.usn, month: m }, x.usnStaff).pdfs[0].canOpen, false);
+});
+
+ok('PDF deleted from Drive: said plainly, no longer counts, made again; a Drive hiccup is not a deletion', () => {
+  const x = pdfServer();
+  x.voucher(x.usn, today);
+  const q = { outletId: x.usn, from: today, to: today };
+  const a = x.good('photosPdf', q);
+  const real = x.s.DriveApp.getFileById;
+  x.s.DriveApp.getFileById = () => { throw new Error('Service error: Drive'); };
+  assert.strictEqual(x.call('openPdf', { id: a.id }).code, 'SERVER');
+  x.s.DriveApp.getFileById = real;
+  assert.strictEqual(x.day(x.usn, today).state, 'made');
+  x.files()[0].setTrashed(true);
+  const gone = x.call('openPdf', { id: a.id });
+  assert(gone.code === 'VALIDATION' && /deleted/.test(gone.error));
+  assert.strictEqual(x.day(x.usn, today).state, 'none');
+  assert.strictEqual(x.good('pdfDays', { outletId: x.usn, month: today.slice(0, 7) }).pdfs.length, 0);
+  const b = x.good('photosPdf', q);
+  assert(!b.cached && b.id !== a.id);
+  x.s.__state.files.splice(x.s.__state.files.findIndex((f) => f.getUrl() === b.url), 1);
+  assert(!x.good('photosPdf', q).cached);
+});
+
+ok('PDF reuse: same list = same PDF; old look, renamed outlet or edited entry = new PDF; old property keys cleaned up', () => {
+  const x = pdfServer(), props = x.s.__state.props;
+  const v = x.voucher(x.usn, today);
+  props.pdf_abc = 'Fold'; props.pdfmeta_abc = '{}';
+  const counters = Object.keys(props).filter((k) => !/^pdf/.test(k)).map((k) => k + '=' + props[k]);
+  const book = x.s.__state.getSS();
+  book.deleteSheet(book.getSheetByName('PDF_Log'));   // a live sheet from before this version
+  const q = { outletId: x.usn, from: today, to: today };
+  const a = x.good('photosPdf', q);
+  assert(book.getSheetByName('PDF_Log'), 'log sheet made by itself');
+  assert(!Object.keys(props).some((k) => /^pdf(meta)?_/.test(k)), 'old keys gone, no new ones');
+  counters.forEach((c) => assert(Object.keys(props).some((k) => k + '=' + props[k] === c), c));
+  assert.strictEqual(x.good('photosPdf', q).id, a.id);
+  assert.strictEqual(x.good('photosPdf', q, x.usnStaff).id, a.id);
+  x.s.PDF_LAYOUT = 'v3';
+  const b = x.good('photosPdf', q);
+  assert(!b.cached && b.id !== a.id, 'other look');
+  x.edit(v, { Description: 'corrected' });
+  assert(!x.good('photosPdf', q).cached, 'edited');
+  x.good('saveOutlet', { id: x.usn, name: 'Usha Nagar 2', code: 'USN', area: 'Indore' });
+  const c = x.good('photosPdf', q);
+  assert(!c.cached && /^Usha Nagar 2 /.test(c.name), c.name);
+});
+
+ok('PDF asked for twice at once: made once, the second waits; never while holding the script lock', () => {
+  const x = pdfServer();
+  x.voucher(x.usn, today);
+  const q = { outletId: x.usn, from: today, to: today };
+  let held = 0, whileMaking, inner, slept = 0;
+  x.s.LockService.getScriptLock = () => ({ waitLock() { held++; }, releaseLock() { held--; } });
+  // While the first is reading photos, the same request arrives; it must wait. The first finishes "during" its sleep.
+  const real = x.s.DriveApp.getFileById, cache = x.s.CacheService.getScriptCache();
+  const making = () => Object.keys(x.s.__cache).filter((k) => /^pdfmaking_/.test(k));
+  x.s.DriveApp.getFileById = (id) => { if (whileMaking === undefined) whileMaking = [held, making().length]; return real(id); };
+  const first = x.good('photosPdf', q);
+  assert.deepStrictEqual(whileMaking, [0, 1], 'photos are read without the lock, with the marker set');
+  assert.strictEqual(making().length, 0);
+  // Second request of a pair: the marker is there and the log row is not there yet.
+  const sheet = x.s.__state.getSS().getSheetByName('PDF_Log'), row = sheet.rows.pop();
+  const sig = row[x.s.SCHEMA.PDF_Log.indexOf('Sig')];
+  cache.put('pdfmaking_' + sig, '1');
+  x.s.Utilities.sleep = () => { if (++slept === 2) { sheet.rows.push(row); cache.remove('pdfmaking_' + sig); } };
+  inner = x.good('photosPdf', q);
+  assert(inner.cached && inner.id === first.id && slept === 2 && x.files().length === 1);
+  // The first one never ends: a clear message, no second copy.
+  sheet.rows.pop();
+  cache.put('pdfmaking_' + sig, '1');
+  x.s.PDF_WAIT_MS = -1;
+  const busy = x.call('photosPdf', q);
+  assert(busy.code === 'VALIDATION' && /already being made/.test(busy.error) && x.files().length === 1);
+  assert.strictEqual(held, 0);
 });
 
 console.log('\n' + pass + ' backend checks passed');
