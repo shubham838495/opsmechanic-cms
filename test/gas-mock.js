@@ -143,6 +143,7 @@ function createContext(opts) {
       getProperty: (k) => (k in props ? props[k] : null),
       setProperty: (k, v) => { props[k] = String(v); },
       getKeys: () => Object.keys(props),
+      getProperties: () => Object.assign({}, props),
       deleteProperty: (k) => { delete props[k]; }
     }) },
     CacheService: { getScriptCache: () => ({
@@ -157,7 +158,7 @@ function createContext(opts) {
     DriveApp: {
       createFolder: () => root,
       getFolderById: () => root,
-      getFileById: (id) => { const f = files.find((x) => x.id === id); if (!f) throw new Error('No file ' + id); return f; }
+      getFileById: (id) => { const f = files.find((x) => x.id === id); if (!f) throw new Error('No item with the given ID could be found: ' + id); return f; }
     },
     Session: { getEffectiveUser: () => ({ getEmail: () => 'owner@example.com' }) },
     MailApp: { sendEmail: (a, b, c) => { mails.push(typeof a === 'object' ? a : { to: a, subject: b, body: c }); } },
@@ -175,6 +176,8 @@ function createContext(opts) {
     },
     Utilities: {
       DigestAlgorithm: { SHA_256: 'sha256', MD5: 'md5' },
+      Charset: { UTF_8: 'utf8' },
+      sleep() {},
       MacAlgorithm: { HMAC_SHA_256: 'sha256' },
       getUuid: () => crypto.randomUUID(),
       computeDigest: (alg, v) => signed(crypto.createHash('sha256').update(Buffer.from(toBytes(v).map((b) => b & 255))).digest()),
@@ -209,6 +212,7 @@ function createContext(opts) {
   let code = fs.readFileSync(opts.codePath, 'utf8');
   if (opts.seed) code = code.replace('var FIRST_RUN_OUTLETS = [];', 'var FIRST_RUN_OUTLETS = ' + JSON.stringify(opts.seed) + ';');
   vm.runInContext(code, ctx, { filename: 'Code.gs' });
+  ctx.__cache = cache;
   ctx.__state = { props, files, mails, triggers, getSS: () => books.DB123, books };
   ctx.post = (body) => JSON.parse(ctx.doPost({ postData: { contents: JSON.stringify(body) } }).content);
   return ctx;
