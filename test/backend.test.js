@@ -615,4 +615,80 @@ ok('imprest amount: a change counts from this month on, never rewrites the balan
   assert.strictEqual(g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month: prev } }).data.opening, 18500);
 });
 
+ok('daily cash / booklet number taken by another phone a moment earlier is refused inside the lock', () => {
+  const o = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Race Test', code: 'RCE', area: 'Indore', openingImprest: 1000 } })
+    .data.outlets.find((x) => x.code === 'RCE');
+  const pic = { voucher: { data: tinyJpeg, mime: 'image/jpeg' } };
+  // The other phone's row lands after this request's first check, just before it takes the lock.
+  const realFlush = g.SpreadsheetApp.flush;
+  function raceWith(row) {
+    let once = true;
+    g.SpreadsheetApp.flush = function () { if (once) { once = false; g.appendObj_(row.sheet, row.data); } return realFlush.apply(this, arguments); };
+  }
+  try {
+    raceWith({ sheet: 'Daily_Cash', data: { Entry_ID: 'DC-RCE-OTHER', Client_ID: 'otherphone-1', Outlet_ID: o.id, Date: today, Cash_Added_For_Banking: 50 } });
+    const dc = g.post({ action: 'submitDailyCash', token: A(), data: { clientId: 'racedc-01', outletId: o.id, date: today, cashAdded: 100, deposit: 0 } });
+    assert.strictEqual(dc.code, 'VALIDATION', JSON.stringify(dc));
+    assert(/already saved/.test(dc.error));
+    raceWith({ sheet: 'Vouchers', data: { Voucher_ID: 'VCH-RCE-OTHER', Client_ID: 'otherphone-2', Outlet_ID: o.id, Date: today, Booklet_No: '0900', Amount_INR: 5 } });
+    const v = g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'racevch-01', outletId: o.id, date: today, vendor: 'Ice Co', amount: 40, bookletNo: '0900', photos: pic } });
+    assert.strictEqual(v.code, 'VALIDATION', JSON.stringify(v));
+    assert(/already used/.test(v.error));
+  } finally {
+    g.SpreadsheetApp.flush = realFlush;
+  }
+  assert.strictEqual(g.readAll_('Daily_Cash').filter((r) => String(r.Outlet_ID) === o.id).length, 1);
+  assert.strictEqual(g.readAll_('Vouchers').filter((r) => String(r.Outlet_ID) === o.id).length, 1);
+});
+
+ok('register spreadsheet: banking amounts are numbers, voucher numbers stay text', () => {
+  const o = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Sheet Test', code: 'SHT', area: 'Indore', openingImprest: 1000 } })
+    .data.outlets.find((x) => x.code === 'SHT');
+  assert(g.post({ action: 'submitDailyCash', token: A(), data: { clientId: 'shtdc-001', outletId: o.id, date: today, cashAdded: 12500, deposit: 2000 } }).ok);
+  assert(g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'shtvch-01', outletId: o.id, date: today, vendor: 'Dairy', amount: 60, bookletNo: '00457',
+    photos: { voucher: { data: tinyJpeg, mime: 'image/jpeg' } } } }).ok);
+  assert(g.post({ action: 'buildImprestSheet', token: A(), data: { outletId: o.id, month: today.slice(0, 7) } }).ok);
+  const rows = g.imprestBook_().getSheetByName('SHT ' + today.slice(0, 7)).rows;
+  const bankHead = rows.findIndex((r) => r[0] === 'BANKING SHEET (date wise)');
+  const day = rows.slice(bankHead).find((r) => r[0] === today);
+  assert.strictEqual(day[1], 12500, 'Cash collected is a number');
+  assert(rows.slice(0, bankHead).some((r) => typeof r[1] === 'string' && /\/ 00457$/.test(r[1])), 'booklet no. kept as text with its zeros');
+});
+
+ok('outlet: an empty imprest amount or banking due is refused, a missing one keeps the amount', () => {
+  let o = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Blank Test', code: 'BLK', area: 'Indore', openingImprest: 20000, openingBankingDue: 300 } })
+    .data.outlets.find((x) => x.code === 'BLK');
+  assert(g.post({ action: 'submitReimbursement', token: A(), data: { clientId: 'blkrmb-01', outletId: o.id, date: today, amount: 100, mode: 'Cash' } }).ok);
+  const blank = g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Blank Test', code: 'BLK', openingImprest: '' } });
+  assert.strictEqual(blank.code, 'VALIDATION', JSON.stringify(blank));
+  assert.strictEqual(g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Blank Test', code: 'BLK', openingImprest: 'abc' } }).code, 'VALIDATION');
+  assert.strictEqual(g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Blank Test', code: 'BLK', openingImprest: 20000, openingBankingDue: '' } }).code, 'VALIDATION');
+  assert.strictEqual(g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Blank Test', code: 'BLK', openingImprest: 20000, openingBankingDue: -5 } }).code, 'VALIDATION');
+  o = g.post({ action: 'saveOutlet', token: A(), data: { id: o.id, name: 'Blank Test', code: 'BLK', area: 'Indore 2' } }).data.outlets.find((x) => x.code === 'BLK');
+  assert.deepStrictEqual([o.openingImprest, o.openingBalance, o.openingBankingDue, o.area], [20000, 20000, 300, 'Indore 2']);
+  assert.strictEqual(String(g.readAll_('Outlets').find((x) => x.Outlet_Code === 'BLK').Imprest_Amount || ''), '');
+});
+
+ok('payment and imprest-received modes: only known ones, kept in their usual spelling', () => {
+  const o = g.post({ action: 'saveOutlet', token: A(), data: { name: 'Mode Test', code: 'MOD', area: 'Indore', openingImprest: 1000 } })
+    .data.outlets.find((x) => x.code === 'MOD');
+  const v = g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'modvch-01', outletId: o.id, date: today, vendor: 'Dairy', amount: 60, paymentMode: 'UPI',
+    photos: { voucher: { data: tinyJpeg, mime: 'image/jpeg' } } } });
+  const edit = (kind, id, changes) => g.post({ action: 'editRecord', token: A(), data: { kind, id, reason: 'fix mode', changes } });
+  assert.strictEqual(edit('voucher', v.data.id, { Payment_Mode: 'Gpay' }).code, 'VALIDATION');
+  assert(edit('voucher', v.data.id, { Payment_Mode: 'imprest cash' }).ok);
+  assert.strictEqual(g.readAll_('Vouchers').find((r) => r.Voucher_ID === v.data.id).Payment_Mode, 'Imprest Cash');
+  assert.strictEqual(g.post({ action: 'imprest', token: A(), data: { outletId: o.id, month: today.slice(0, 7) } }).data.spent, 60);
+  const r = g.post({ action: 'submitReimbursement', token: A(), data: { clientId: 'modrmb-01', outletId: o.id, date: today, amount: 100, mode: 'Cash' } });
+  assert.strictEqual(edit('reimburse', r.data.id, { Mode: 'From Cafe Kitty' }).code, 'VALIDATION');
+  assert(edit('reimburse', r.data.id, { Mode: 'from CAFE cash' }).ok);
+  assert.strictEqual(g.readAll_('Imprest_Reimbursements').find((x) => x.Reimb_ID === r.data.id).Mode, 'From cafe cash');
+  const b = g.post({ action: 'submitDueBill', token: A(), data: { clientId: 'moddue-01', outletId: o.id, date: today, vendor: 'Gas', amount: 500 } });
+  assert.strictEqual(g.post({ action: 'markDuePaid', token: A(), data: { billId: b.data.id, paidOn: today, payMode: 'Imprest' } }).code, 'VALIDATION');
+  assert(g.post({ action: 'markDuePaid', token: A(), data: { billId: b.data.id, paidOn: today, payMode: 'IMPREST CASH' } }).ok);
+  assert.strictEqual(g.readAll_('Due_Bills').find((x) => x.Bill_ID === b.data.id).Pay_Mode, 'Imprest Cash');
+  assert(edit('dueBill', b.data.id, { Pay_Mode: 'cheque' }).ok);
+  assert.strictEqual(g.readAll_('Due_Bills').find((x) => x.Bill_ID === b.data.id).Pay_Mode, 'Cheque');
+});
+
 console.log('\n' + pass + ' backend checks passed');

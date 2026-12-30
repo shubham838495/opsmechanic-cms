@@ -531,19 +531,34 @@ function submitVoucher_(d, user) {
     if (!d.photos || !d.photos.voucher) fail_('VALIDATION', 'Voucher photo or PDF is required.');
     // Optional number printed on the outlet's own voucher booklet. Must not repeat within the outlet.
     var booklet = clean_(d.bookletNo).slice(0, 30);
-    if (booklet) {
-      var used = liveAll_('Vouchers').filter(function (v) {
-        return String(v.Outlet_ID) === String(outlet.Outlet_ID) && String(v.Booklet_No || '').toLowerCase() === booklet.toLowerCase();
-      })[0];
-      if (used) fail_('VALIDATION', 'Booklet voucher no. ' + booklet + ' is already used on ' + used.Voucher_ID + ' (' + used.Date + '). Check the number.');
-    }
+    requireBookletFree_(outlet.Outlet_ID, booklet, '');
     return {
       Booklet_No: booklet,
       Date: requireDate_(d.date), Vendor_Name: clean_(d.vendor), Category: clean_(d.category),
       Description: clean_(d.description), Amount_INR: amount, Bill_Ref_No: clean_(d.billRef),
       Payment_Mode: clean_(d.paymentMode) || 'Imprest Cash', Status: 'SUBMITTED'
     };
-  }, { voucher: 'Voucher_Photo_URL', bill: 'Bill_Photo_URL' });
+  }, { voucher: 'Voucher_Photo_URL', bill: 'Bill_Photo_URL' }, function (outlet, fields) {
+    requireBookletFree_(outlet.Outlet_ID, fields.Booklet_No, '');
+  });
+}
+
+/** Booklet numbers must not repeat within an outlet (any live voucher other than exceptId). */
+function requireBookletFree_(outletId, booklet, exceptId) {
+  if (!booklet) return;
+  var used = liveAll_('Vouchers').filter(function (v) {
+    return String(v.Outlet_ID) === String(outletId) && String(v.Voucher_ID) !== String(exceptId) &&
+      String(v.Booklet_No || '').toLowerCase() === String(booklet).toLowerCase();
+  })[0];
+  if (used) fail_('VALIDATION', 'Booklet voucher no. ' + booklet + ' is already used on ' + used.Voucher_ID + ' (' + used.Date + '). Check the number.');
+}
+
+/** One daily cash entry per outlet per day (any live entry other than exceptId). */
+function requireDayFree_(outletId, date, exceptId) {
+  var dup = liveAll_('Daily_Cash').filter(function (r) {
+    return String(r.Outlet_ID) === String(outletId) && String(r.Date) === date && String(r.Entry_ID) !== String(exceptId);
+  })[0];
+  if (dup) fail_('VALIDATION', 'Daily cash for ' + date + ' is already saved for this outlet (' + dup.Entry_ID + ').');
 }
 
 function submitDueBill_(d, user) {
@@ -559,10 +574,7 @@ function submitDueBill_(d, user) {
 function submitDailyCash_(d, user) {
   return saveRecord_('Daily_Cash', 'DC', d, user, function (outlet) {
     var date = requireDate_(d.date);
-    var dup = liveAll_('Daily_Cash').filter(function (r) {
-      return String(r.Outlet_ID) === String(outlet.Outlet_ID) && String(r.Date) === date;
-    })[0];
-    if (dup) fail_('VALIDATION', 'Daily cash for ' + date + ' is already saved for this outlet (' + dup.Entry_ID + ').');
+    requireDayFree_(outlet.Outlet_ID, date, '');
     var added = requireNumber_(d.cashAdded, 'Cash added for banking');
     return {
       // "Cash collected" is no longer asked: it is the same as the cash added for banking.
@@ -572,7 +584,9 @@ function submitDailyCash_(d, user) {
       Platform_Sales: platformSales_(d.platforms),
       Cash_Expenses: requireNumber_(d.cashExpenses, 'Expenses paid from sales cash')
     };
-  }, { slip: 'Deposit_Slip_URL' });
+  }, { slip: 'Deposit_Slip_URL' }, function (outlet, fields) {
+    requireDayFree_(outlet.Outlet_ID, fields.Date, '');
+  });
 }
 
 /**
@@ -617,9 +631,10 @@ function submitReimbursement_(d, user) {
  * Shared save path for every record type.
  *   1. Same Client_ID already saved → return it (retry after a dropped connection).
  *   2. Validate, save photos to Drive (slow; done outside the lock).
- *   3. Under the lock: check Client_ID again, make the ID, append the row.
+ *   3. Under the lock: check Client_ID again, run checkInLock (rules like "one daily cash per day" that two
+ *      phones saving at once could both pass in step 2), make the ID, append the row.
  */
-function saveRecord_(sheetName, prefix, d, user, buildFields, photoColumns) {
+function saveRecord_(sheetName, prefix, d, user, buildFields, photoColumns, checkInLock) {
   var clientId = String(d.clientId || '');
   if (!/^[A-Za-z0-9-]{8,64}$/.test(clientId)) fail_('VALIDATION', 'Missing record ID from the app. Update the app.');
   var idCol = SCHEMA[sheetName][0];
@@ -662,6 +677,14 @@ function saveRecord_(sheetName, prefix, d, user, buildFields, photoColumns) {
     if (again) {
       savedFiles.forEach(function (f) { f.setTrashed(true); });
       return { id: again[idCol], duplicate: true, record: publicRecord_(again) };
+    }
+    if (checkInLock) {
+      try {
+        checkInLock(outlet, fields);
+      } catch (ruleErr) {
+        savedFiles.forEach(function (f) { f.setTrashed(true); });
+        throw ruleErr;
+      }
     }
     var id = nextId_(prefix, outlet.Outlet_Code, fields.Date);
     var row = {};
@@ -1046,25 +1069,18 @@ function editRecord_(d, user) {
       else if (how === 'optdate') { v = clean_(v); if (v) { v = requireDate_(v); if (v > fmtDate_(new Date())) fail_('VALIDATION', 'Date cannot be in the future.'); } }
       else if (how === 'platforms') v = platformSales_(v);
       else v = clean_(v).slice(0, 300);
+      // These decide which balance an entry moves, so only the known spellings are kept.
+      if (k === 'Payment_Mode') v = pickMode_(v, voucherPayModes_(), 'Paid by');
+      else if (k === 'Pay_Mode' && v) v = pickMode_(v, duePayModes_(), 'Paid by');
+      else if (k === 'Mode') v = pickMode_(v, REIMBURSE_MODES, 'Received as');
       var before = rec[k] === undefined || rec[k] === null ? '' : String(rec[k]);
       if (String(v) === before) return;
       patch[k] = v;
       diff.push(k + ': "' + before + '" → "' + v + '"');
     });
     if (!diff.length) return { id: t.id, changed: false };
-    if (patch.Booklet_No) {
-      var used = liveAll_('Vouchers').filter(function (v) {
-        return String(v.Outlet_ID) === String(rec.Outlet_ID) && String(v.Voucher_ID) !== t.id &&
-          String(v.Booklet_No || '').toLowerCase() === String(patch.Booklet_No).toLowerCase();
-      })[0];
-      if (used) fail_('VALIDATION', 'Booklet voucher no. ' + patch.Booklet_No + ' is already used on ' + used.Voucher_ID + '.');
-    }
-    if (patch.Date && t.slot.sheet === 'Daily_Cash') {
-      var taken = liveAll_('Daily_Cash').filter(function (r) {
-        return String(r.Outlet_ID) === String(rec.Outlet_ID) && String(r.Date) === patch.Date && String(r.Entry_ID) !== t.id;
-      })[0];
-      if (taken) fail_('VALIDATION', 'Daily cash for ' + patch.Date + ' is already saved for this outlet (' + taken.Entry_ID + ').');
-    }
+    if (patch.Booklet_No) requireBookletFree_(rec.Outlet_ID, patch.Booklet_No, t.id);
+    if (patch.Date && t.slot.sheet === 'Daily_Cash') requireDayFree_(rec.Outlet_ID, patch.Date, t.id);
     if (patch.Cash_Added_For_Banking !== undefined) patch.Cash_Collected = patch.Cash_Added_For_Banking;
     if (patch.Status === 'PAID' && rec.Status !== 'PAID') { if (!patch.Paid_On) patch.Paid_On = fmtDate_(new Date()); patch.Paid_By = user.Username; }
     if (t.slot.sheet === 'Due_Bills' && (patch.Status || rec.Status) !== 'PAID') {
@@ -1118,6 +1134,7 @@ function markDuePaid_(d, user) {
     if (paidOn > fmtDate_(new Date())) fail_('VALIDATION', 'Paid date cannot be in the future.');
     // How it was paid. "Imprest Cash" takes the amount out of the imprest on the paid date.
     var payMode = clean_(d.payMode).slice(0, 60);
+    if (payMode) payMode = pickMode_(payMode, duePayModes_(), 'Paid by');
     updateRow_('Due_Bills', bill._row, { Status: 'PAID', Paid_On: paidOn, Paid_By: user.Username,
       Pay_Mode: payMode, Pay_Ref: clean_(d.payRef).slice(0, 120) });
     log_('INFO', 'markDuePaid', user.Username, 'Paid ' + bill.Bill_ID + (payMode ? ' by ' + payMode : ''), '');
@@ -1180,10 +1197,14 @@ function saveOutlet_(d, user) {
     var all = readAll_('Outlets');
     var clash = all.filter(function (o) { return String(o.Outlet_Code) === code && String(o.Outlet_ID) !== String(d.id || ''); })[0];
     if (clash) fail_('VALIDATION', 'Code ' + code + ' is already used by ' + clash.Outlet_Name + '.');
-    var amount = Number(d.openingImprest) || 0;
-    if (amount < 0) fail_('VALIDATION', 'Imprest amount cannot be negative.');
+    // A box left empty must not quietly become 0: that moves the imprest or the banking due.
+    // Left out of the request altogether: a new outlet starts at 0, an existing one keeps its amount.
+    var amountGiven = d.openingImprest !== undefined && d.openingImprest !== null;
+    var amount = amountGiven ? requireFilledMoney_(d.openingImprest, 'Imprest amount') : 0;
     var fields = { Outlet_Code: code, Outlet_Name: name, Area: clean_(d.area), Active: d.active === false ? 'FALSE' : 'TRUE' };
-    if (d.openingBankingDue !== undefined) fields.Opening_Banking_Due = Number(d.openingBankingDue) || 0;
+    if (d.openingBankingDue !== undefined && d.openingBankingDue !== null) {
+      fields.Opening_Banking_Due = requireFilledMoney_(d.openingBankingDue, 'Opening banking due');
+    }
     if (d.expenseFrom !== undefined) {
       if (EXPENSE_FROM.indexOf(String(d.expenseFrom)) === -1) fail_('VALIDATION', 'Pick how this cafe pays expenses.');
       fields.Expense_From = String(d.expenseFrom);
@@ -1191,6 +1212,7 @@ function saveOutlet_(d, user) {
     if (d.id) {
       var cur = all.filter(function (o) { return String(o.Outlet_ID) === String(d.id); })[0];
       if (!cur) fail_('VALIDATION', 'Outlet not found.');
+      if (!amountGiven) amount = imprestAmountFor_(cur, fmtDate_(new Date()).slice(0, 7));
       // A new imprest amount applies from this month on; earlier months and the balance stay as they were.
       // An outlet with no imprest entries yet is still being set up: the amount is also its opening balance.
       var month = fmtDate_(new Date()).slice(0, 7);
@@ -1341,6 +1363,25 @@ function deleteOutlet_(d, user) {
 }
 
 // ───────────────────────── imprest ─────────────────────────
+
+/** "Paid by" choices for a voucher: the PAYMENT_MODE list (old values too) and the two built-in modes. */
+function voucherPayModes_() {
+  var vals = readAll_('Lists').filter(function (l) { return l.Type === 'PAYMENT_MODE'; }).map(function (l) { return String(l.Value); });
+  return vals.concat(['Imprest Cash', 'Sales cash']).filter(function (v, i, a) { return v && a.indexOf(v) === i; });
+}
+
+/** "Paid by" choices when a due bill is paid: the voucher modes plus bank transfer and cheque (as in the app). */
+function duePayModes_() {
+  return voucherPayModes_().concat(['Bank transfer', 'Cheque']).filter(function (v, i, a) { return a.indexOf(v) === i; });
+}
+
+/** Returns the allowed spelling of v (case is ignored), or fails. */
+function pickMode_(v, allowed, label) {
+  var s = clean_(v).toLowerCase();
+  var hit = allowed.filter(function (a) { return String(a).toLowerCase() === s; })[0];
+  if (!hit) fail_('VALIDATION', label + ' must be one of: ' + allowed.join(', ') + '.');
+  return hit;
+}
 
 function isImprestPaid_(v) { return IMPREST_PAYMENT_MODES.indexOf(String(v.Payment_Mode || '')) !== -1; }
 
@@ -1620,8 +1661,11 @@ function writeImprestSheet_(book, L, company) {
   rows.push(pad(['Prepared by', '', '', 'Checked by', '', '', 'Approved by']));
   rows.push(pad(['Generated ' + nowStamp_() + ' by ' + APP_NAME]));
 
-  // Text first so Sheets never turns dates or "54460" into something else.
-  sh.getRange(1, 1, rows.length, 2).setNumberFormat('@');
+  // Text first so Sheets never turns dates or "54460" into something else. Column B is text only above the
+  // banking sheet (voucher / booklet numbers); in the banking sheet it holds "Cash collected" amounts, which
+  // must stay numbers, so there only column A (dates) is text.
+  if (bankHead > 1) sh.getRange(1, 1, bankHead - 1, 2).setNumberFormat('@');
+  sh.getRange(bankHead, 1, rows.length - bankHead + 1, 1).setNumberFormat('@');
   sh.getRange(1, 1, rows.length, W).setValues(rows.map(function (r) { return r.map(cellText_); }));
   sh.getRange(1, 1).setFontWeight('bold').setFontSize(14);
   sh.getRange(2, 1, imprestOn ? 3 : 1, W).setFontWeight('bold');
@@ -1854,6 +1898,12 @@ function requireAmount_(v) {
   if (!isFinite(n) || n <= 0) fail_('VALIDATION', 'Amount must be more than 0.');
   if (n > 1000000) fail_('VALIDATION', 'Amount looks too large. Check it.');
   return Math.round(n * 100) / 100;
+}
+
+/** A money box that must be filled in: a number, 0 or more. Empty or not a number → VALIDATION. */
+function requireFilledMoney_(v, label) {
+  if (clean_(v) === '') fail_('VALIDATION', label + ' is empty. Type the amount (0 if none).');
+  return requireNumber_(v, label);
 }
 
 function requireNumber_(v, label) {
