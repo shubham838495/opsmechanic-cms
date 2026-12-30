@@ -116,7 +116,7 @@
   /** A saved read younger than this, with no write since, is shown without calling the server (each call is 1–3 s). */
   var FRESH_MS = 60000;
   /** Calls that only read. Any other successful call changes data, so every saved read becomes out of date. */
-  var READ_ACTIONS = { bootstrap: 1, history: 1, imprest: 1, accounts: 1, getRecord: 1, listUsers: 1, photosPdf: 1, login: 1, buildImprestSheet: 1 };
+  var READ_ACTIONS = { bootstrap: 1, history: 1, imprest: 1, accounts: 1, getRecord: 1, listUsers: 1, photosPdf: 1, login: 1, buildImprestSheet: 1, clientError: 1 };
   state.dirtyAt = Date.now();   // copies saved before this app start are always refreshed once
   function markDirty() { state.dirtyAt = Date.now(); }
   function isFresh(cached) {
@@ -552,18 +552,22 @@
     }).then(function (ls) { state.lastSync = ls || null; });
   }
 
+  var lastSummary = null;
+  /** force: true = the user asked (also retries refused entries), 'net' = internet is back / just logged in. */
   function kickSync(force) {
     // Ask the service worker to do it in the background (survives closing the app on Android)…
-    navigator.serviceWorker && navigator.serviceWorker.ready.then(function (reg) {
+    if (state.pending && navigator.serviceWorker) navigator.serviceWorker.ready.then(function (reg) {
       if (reg.sync) reg.sync.register('om-outbox').catch(function () {});
     });
     // …and also do it right here while the app is open.
-    return OM.sync.run(!!force).then(function (s) {
-      if (s.authError) { toast('Session expired — log in again to finish uploading.', true); logout(true); return s; }
+    return OM.sync.run(force || false).then(function (s) {
+      if (s === lastSummary) return s;      // two callers shared one run: tell the user once
+      lastSummary = s;
+      if (s.authError) { logout(true); return s; }
       if (s.sent) toast(s.sent + ' uploaded ✓');
       if (s.failed) toast(s.failed + ' could not be saved — open Uploads to fix', true);
       return s;
-    }).catch(function (e) { toast('Upload error: ' + e.message, true); })
+    }).catch(function (e) { report('sync', e); toast('Upload error: ' + (e && e.message || e), true); })
       .then(function (s) {
         var before = state.pending + '|' + state.failed;
         if (s && s.sent) markDirty();
@@ -582,15 +586,99 @@
               if (/^#\/accounts/.test(location.hash) && acc) loadAccounts();
             });
           }
+          if (s && !s.offline && !s.noLogin) sendReports();
           return s;
         });
-      });
+      }).catch(function (e) { report('sync', e); });
   }
 
+  /** Redraws the open screen when it shows live numbers. Several calls close together draw once. */
+  var liveTimer = 0;
   function rerenderIfLive() {
-    var r = location.hash.replace('#/', '').split('/')[0] || 'home';
-    if (r === 'home' || r === 'uploads' || r === 'more') render();
+    if (liveTimer) return;
+    liveTimer = setTimeout(function () {
+      liveTimer = 0;
+      var r = location.hash.replace('#/', '').split('/')[0] || 'home';
+      if (r === 'home' || r === 'uploads' || r === 'more') render();
+    }, 50);
   }
+  /** Opens a screen, drawing it once (a changed hash draws by itself). */
+  function go(hash) { if (location.hash === hash) render(); else location.hash = hash; }
+
+  /** True while an entry form, or anything on top of the page (camera, crop, sheet, PDF), is open. */
+  function busyScreen() {
+    if (/^#\/new\//.test(location.hash)) return true;
+    return Array.prototype.some.call(document.body.children, function (el) {
+      if (/^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(el.tagName) || el.hidden || /^(net|app|tabs|toast)$/.test(el.id)) return false;
+      return getComputedStyle(el).position === 'fixed' && el.offsetWidth > 0;
+    });
+  }
+
+  // ───────────── error reports ─────────────
+
+  /**
+   * Remembers a fault on this phone (kv clientErrors, newest 20) until it can be sent to the server.
+   * Only technical text: never what was typed.
+   */
+  function report(kind, err) {
+    var msg = String((err && err.message) || err || 'Unknown error').slice(0, 300);
+    if (err instanceof OM.api.NetworkError || err instanceof OM.api.ApiError) return Promise.resolve();   // normal, shown where it happens
+    if (/ResizeObserver loop/.test(msg)) return Promise.resolve();
+    var clean = function (t) { return t.replace(/(https?:\/\/[^\s?#)]+)[?#][^\s:)]*/g, '$1'); };
+    var mem = [];
+    if (navigator.deviceMemory) mem.push(navigator.deviceMemory + ' GB phone');
+    if (performance.memory) mem.push(Math.round(performance.memory.usedJSHeapSize / 1048576) + ' of ' + Math.round(performance.memory.jsHeapSizeLimit / 1048576) + ' MB used');
+    var item = { at: nowIso(), kind: kind, message: clean(msg), stack: clean(String((err && err.stack) || '')).slice(0, 1200),
+      route: location.hash.slice(0, 80), version: APP_VERSION, ua: navigator.userAgent.slice(0, 200), mem: mem.join(', '), n: 1 };
+    return OM.db.update('kv', 'clientErrors', function (list) {
+      list = list || [];
+      var same = list.filter(function (x) { return x.kind === item.kind && x.message === item.message && x.route === item.route; })[0];
+      if (same) { same.n = (same.n || 1) + 1; same.at = item.at; } else list.push(item);
+      return list.slice(-20);
+    }).catch(function () {});   // storage itself is broken: nothing more to do
+  }
+
+  /** Sends the remembered faults. If the server refuses, they stay on the phone until the next app start. */
+  var reportsOff = 0, reportsBusy = false;
+  function sendReports() {
+    if (reportsBusy || Date.now() < reportsOff || !navigator.onLine || !state.boot) return Promise.resolve();
+    reportsBusy = true;
+    return Promise.all([OM.db.get('kv', 'token'), OM.db.get('kv', 'clientErrors')]).then(function (r) {
+      var list = r[1] || [];
+      if (!r[0] || !list.length) return;
+      return OM.api.call('clientError', { items: list.map(function (x) {
+        return { at: x.at, kind: x.kind, message: x.message + (x.n > 1 ? ' (×' + x.n + ')' : ''), stack: x.stack, route: x.route, version: x.version, ua: x.ua, mem: x.mem };
+      }) }, { timeoutMs: 30000 }).then(function () {
+        return OM.db.update('kv', 'clientErrors', function (now) {
+          return (now || []).filter(function (x) {   // keep what happened while sending
+            return !list.some(function (y) { return y.at === x.at && y.kind === x.kind && y.message === x.message; });
+          });
+        });
+      });
+    }).catch(function (e) {
+      reportsOff = e instanceof OM.api.NetworkError ? Date.now() + 10 * 60000 : Infinity;
+    }).then(function () { reportsBusy = false; });
+  }
+
+  /** Shown instead of a blank screen. */
+  function crashCard() {
+    document.getElementById('tabs').hidden = !state.boot;
+    $app.innerHTML = '<div class="card crash"><div class="empty-ic">⚠</div><h2>Something went wrong</h2>' +
+      '<p>This screen could not open. Your saved entries are safe on this phone.</p>' +
+      '<button type="button" class="btn accent" id="crashReload">↻ Reload</button>' +
+      '<button type="button" class="btn light" id="crashHome">⌂ Go to Home</button></div>';
+    document.getElementById('crashReload').onclick = function (ev) { busy(ev.target, true, 'Reloading…'); OM.reload(true); };
+    document.getElementById('crashHome').onclick = function () { go('#/home'); };
+  }
+  function crashed(err) { report('render', err); crashCard(); }
+
+  /** A fault outside render(): tell the user only when the screen they asked for never appeared. */
+  function onFault(kind, err) {
+    report(kind, err);
+    if (drawing && Date.now() - drawing.at < 8000 && $app.firstElementChild === drawing.old && !busyScreen()) crashCard();
+  }
+  window.addEventListener('error', function (e) { if (e.error || e.message) onFault('error', e.error || { message: e.message }); });
+  window.addEventListener('unhandledrejection', function (e) { onFault('promise', e.reason); });
 
   // ───────────── auth ─────────────
 
@@ -602,11 +690,23 @@
         if (expired) return;
         return OM.db.del('kv', 'boot');
       }).then(function () {
-        state.boot = expired ? state.boot : null;
-        location.hash = '#/login';
-        render();
+        if (expired && busyScreen()) {
+          // Never throw away what is being typed: it can be saved on the phone without a session. Login comes after.
+          state.sessionEnded = true;
+          netBanner();
+          return;
+        }
+        if (expired && document.getElementById('loginForm')) return;   // already there; keep what is typed
+        if (!expired) state.boot = null;
+        showLogin();
       });
     });
+  }
+  function showLogin() {
+    state.sessionEnded = false;
+    netBanner();
+    history.replaceState(null, '', '#/login');   // no hashchange, so the login screen is drawn once
+    viewLogin();
   }
 
   function viewLogin() {
@@ -616,8 +716,9 @@
       '<h1>' + esc(name) + '</h1><p class="muted center">Vouchers · Due bills · Daily cash</p>' +
       '<div id="loginMsg"></div>' +
       '<form class="card" id="loginForm" autocomplete="on">' +
-      '<label for="u">Username</label><input id="u" name="username" autocapitalize="none" autocomplete="username" required>' +
-      '<label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password" required>' +
+      '<label for="u">Username</label><input id="u" name="username" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="username" required>' +
+      '<label for="p">Password</label><div class="pass"><input id="p" name="password" type="password" autocapitalize="none" autocorrect="off" spellcheck="false" autocomplete="current-password" required>' +
+      '<button type="button" class="btn sm light" id="showPass" aria-pressed="false" aria-label="Show password">Show</button></div>' +
       '<button class="btn accent" type="submit">Log in</button></form>' +
       '<p class="muted center">First login needs internet. After that the app works offline.</p></div>';
     OM.db.get('kv', 'apiUrl').then(function (saved) {
@@ -629,15 +730,32 @@
       document.getElementById('u').value = state.boot.user.username;
       document.getElementById('loginMsg').innerHTML = '<div class="banner">Your session ended. Log in again — saved entries are safe and will upload.</div>';
     }
+    document.getElementById('showPass').onclick = function () {
+      var p = document.getElementById('p'), show = p.type === 'password';
+      p.type = show ? 'text' : 'password';
+      this.textContent = show ? 'Hide' : 'Show';
+      this.setAttribute('aria-pressed', show);
+      this.setAttribute('aria-label', show ? 'Hide password' : 'Show password');
+      p.focus();
+    };
     document.getElementById('loginForm').onsubmit = function (ev) {
       ev.preventDefault();
-      var btn = ev.target.querySelector('button');
+      var btn = ev.target.querySelector('button[type=submit]');
+      // Usernames have no spaces: "Scheme 140" means scheme140.
+      var uEl = document.getElementById('u');
+      uEl.value = uEl.value.replace(/[\s\u200b-\u200d\ufeff]+/g, '').toLowerCase();
       busy(btn, true, 'Logging in…');
-      OM.api.call('login', { username: document.getElementById('u').value.trim(), password: document.getElementById('p').value })
+      OM.api.call('login', { username: uEl.value, password: document.getElementById('p').value })
         .then(function (res) {
           return OM.db.put('kv', res.token, 'token').then(function () { return saveBoot(res.bootstrap); });
         })
-        .then(function () { location.hash = '#/home'; render(); kickSync(true); })
+        .then(function () {
+          var to = state.afterLogin || '#/home';
+          state.afterLogin = ''; state.sessionEnded = false;
+          netBanner();
+          go(to);
+          kickSync('net');
+        })
         .catch(function (e) {
           busy(btn, false);
           var msg = e instanceof OM.api.NetworkError ? 'Cannot reach the server: ' + e.message : e.message;
@@ -1004,50 +1122,221 @@
   var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash', reimburse: 'Imprest received', attach: 'Photo added' };
 
   function viewUploads() {
-    OM.db.all('outbox').then(function (items) {
+    return OM.db.all('outbox').then(function (items) {
+      if (!/^#\/uploads/.test(location.hash)) return;      // the user moved on while this was loading
       items.sort(function (a, b) { return String(b.createdAt).localeCompare(String(a.createdAt)); });
       var open = items.filter(function (i) { return i.status !== 'done'; });
       var done = items.filter(function (i) { return i.status === 'done'; }).slice(0, 30);
       function row(i) {
-        var p = i.payload;
+        var p = i.payload, id = esc(i.clientId);
         var pill = i.status === 'done' ? '<span class="pill ok">Uploaded</span>'
           : i.status === 'error' ? '<span class="pill bad">Needs fix</span>'
           : i.status === 'uploading' ? '<span class="pill blue">Uploading</span>'
           : '<span class="pill warn">Waiting</span>';
-        var other = i.status !== 'done' && OM.sync.otherOwner(i, state.boot && state.boot.user);
+        var isOpen = i.status !== 'done';
+        var other = isOpen && OM.sync.otherOwner(i, state.boot && state.boot.user);
         var amt = p.amount ? inr(p.amount) : p.deposit !== undefined ? 'Dep ' + inr(p.deposit) : '';
+        var hasPhoto = isOpen && Object.keys(i.photos || {}).some(function (k) { return i.photos[k].blob; });
+        var fixable = i.status === 'error' && !other && (FIX_FIELDS[i.type] || i.photoBad);
+        var btns = (fixable ? '<button type="button" class="btn sm accent" data-fix="' + id + '">✏ Fix</button>' : '') +
+          (hasPhoto ? '<button type="button" class="btn sm light" data-photo="' + id + '">🖼 Photo</button>' : '') +
+          (i.status === 'error' && !other ? '<button type="button" class="btn sm light" data-retry="' + id + '">Retry</button>' : '') +
+          (i.status === 'error' ? '<button type="button" class="btn sm danger" data-del="' + id + '">Delete</button>' : '');
         return '<div class="item"><div class="main"><b>' + esc(TYPE_LABEL[i.type]) + (p.vendor ? ' · ' + esc(p.vendor) : '') + (p.label ? ' · ' + esc(p.label) : '') + '</b>' +
-          '<div class="sub">' + esc(p.date) + ' · ' + pill + (i.serverId ? ' · ' + esc(i.serverId) : '') +
-          (i.attempts && i.status !== 'done' ? ' · tried ' + i.attempts + '×' : '') + '</div>' +
+          '<div class="sub">' + esc(p.date) + (p.bookletNo ? ' · Booklet ' + esc(p.bookletNo) : '') + ' · ' + pill + (i.serverId ? ' · ' + esc(i.serverId) : '') +
+          (i.attempts && isOpen ? ' · tried ' + i.attempts + '×' : '') + '</div>' +
           (other ? '<div class="sub">Saved by ' + esc(i.owner.name) + ' — uploads when they log in on this phone</div>' : '') +
-          (i.lastError && i.status !== 'done' ? '<div class="err">' + esc(i.lastError) + '</div>' : '') +
-          (i.status === 'error' ? '<div style="margin-top:6px;display:flex;gap:6px"><button class="btn sm light" data-retry="' + esc(i.clientId) + '">Retry</button>' +
-            '<button class="btn sm danger" data-del="' + esc(i.clientId) + '">Delete</button></div>' : '') +
+          (i.lastError && isOpen ? '<div class="err">' + esc(i.lastError) + '</div>' : '') +
+          (btns ? '<div class="up-btns">' + btns + '</div>' : '') +
           '</div><div class="amt">' + esc(amt) + '</div></div>';
       }
       $app.innerHTML = header('Uploads', { sub: false }) +
-        (!navigator.onLine ? '<div class="banner">You are offline. Entries are safe on this phone and will upload automatically.</div>' : '') +
+        (offlineNow() ? '<div class="banner">You are offline. Entries are safe on this phone and will upload automatically.</div>' : '') +
+        (state.storage && state.storage.low ? '<div class="banner bad">This phone is almost full. Free some space so that new entries can be saved.</div>' : '') +
         '<div class="card"><h2>Not uploaded yet (' + open.length + ')</h2>' +
         (open.length ? '<div class="list">' + open.map(row).join('') + '</div><button class="btn light" id="syncAll">⇪ Upload now</button>'
           : '<div class="empty">Nothing waiting ✓</div>') + '</div>' +
-        '<div class="card"><h2>Recently uploaded</h2>' + (done.length ? '<div class="list">' + done.map(row).join('') + '</div>' : '<div class="empty">None yet</div>') + '</div>';
+        '<div class="card"><h2>Recently uploaded</h2>' + (done.length ? '<div class="list">' + done.map(row).join('') + '</div>' : '<div class="empty">None yet</div>') + '</div>' +
+        (state.storage ? '<p class="muted center">' + (state.storage.kept ? 'Waiting entries are protected on this phone ✓'
+          : 'Install the app from More, so the phone does not clear waiting entries when space is low.') + '</p>' : '');
       var s = document.getElementById('syncAll');
       if (s) s.onclick = function () { busy(s, true, 'Uploading…'); kickSync(true).then(rerenderIfLive); };
-      $app.querySelectorAll('[data-retry]').forEach(function (b) {
-        b.onclick = function () {
-          OM.db.get('outbox', b.dataset.retry).then(function (it) {
-            it.status = 'pending'; it.nextAttemptAt = 0;
-            return OM.db.put('outbox', it);
-          }).then(function () { kickSync(true); });
-        };
+      function on(attr, fn) {
+        $app.querySelectorAll('[data-' + attr + ']').forEach(function (b) { b.onclick = function () { fn(b.dataset[attr], b); }; });
+      }
+      on('retry', function (id, b) {
+        busy(b, true, 'Uploading…');
+        OM.sync.amend(id, function () {}).then(refreshCounts).then(function () { return kickSync(false); }).then(rerenderIfLive)
+          .catch(function (e) { toast('Could not retry: ' + e.message, true); rerenderIfLive(); });
       });
-      $app.querySelectorAll('[data-del]').forEach(function (b) {
-        b.onclick = function () {
-          if (!confirm('Delete this entry from the phone? It was NOT saved on the server.')) return;
-          OM.db.del('outbox', b.dataset.del).then(refreshCounts).then(render);
-        };
+      on('photo', showWaitingPhoto);
+      on('fix', openFix);
+      on('del', function (id) {
+        var it = open.filter(function (i) { return i.clientId === id; })[0];
+        var who = it && OM.sync.otherOwner(it, state.boot && state.boot.user) ? ' It was saved by ' + it.owner.name + '.' : '';
+        if (!confirm('Delete this entry from the phone? It was NOT saved on the server.' + who)) return;
+        OM.db.del('outbox', id).then(refreshCounts).then(render).catch(function (e) { toast('Could not delete: ' + e.message, true); });
       });
     });
+  }
+
+  /** Bottom sheet; close() also runs onClose. */
+  function sheet(html, onClose) {
+    var ov = document.createElement('div');
+    ov.className = 'sheet';
+    ov.innerHTML = '<div class="sheet-card edit-card">' + html + '</div>';
+    document.body.appendChild(ov);
+    ov.close = function () { ov.remove(); if (onClose) onClose(); };
+    return ov;
+  }
+
+  /** The photos of an entry that is still on this phone. */
+  function showWaitingPhoto(clientId) {
+    OM.db.get('outbox', clientId).then(function (it) {
+      var kinds = Object.keys((it && it.photos) || {}).filter(function (k) { return it.photos[k].blob; });
+      if (!kinds.length) { toast('The photo is uploaded already'); return rerenderIfLive(); }
+      var urls = [];
+      var ov = sheet('<h2>' + esc(TYPE_LABEL[it.type]) + (it.payload.vendor ? ' · ' + esc(it.payload.vendor) : '') + '</h2>' + kinds.map(function (k) {
+        var u = URL.createObjectURL(it.photos[k].blob);
+        urls.push(u);
+        return '<p class="muted">' + esc(KIND_LABEL[k] || k) + '</p>' + (it.photos[k].mime === 'application/pdf'
+          ? '<a class="btn light" target="_blank" rel="noopener" href="' + u + '">📄 Open PDF</a>'
+          : '<img class="up-photo" src="' + u + '" alt="' + esc(KIND_LABEL[k] || k) + '">');
+      }).join('') + '<button type="button" class="btn" data-x>Close</button>', function () { urls.forEach(function (u) { URL.revokeObjectURL(u); }); });
+      ov.querySelectorAll('img').forEach(function (img) {
+        img.onerror = function () { img.outerHTML = '<div class="err">This photo cannot be read any more on this phone.</div>'; };
+      });
+      ov.onclick = function (e) { if (e.target === ov || e.target.closest('[data-x]')) ov.close(); };
+    }).catch(function (e) { toast('Could not open the photo: ' + e.message, true); });
+  }
+
+  // ───────────── fix an entry the server refused ─────────────
+
+  /** What staff can correct before sending again: [payload key, label, kind]. */
+  var FIX_FIELDS = {
+    voucher: [['bookletNo', 'Voucher no. from your booklet (can be empty)', 'text'], ['date', 'Date', 'date'], ['vendor', 'Vendor', 'vendor'],
+      ['amount', 'Amount (₹)', 'amount'], ['paymentMode', 'Paid by', 'pay']],
+    dueBill: [['date', 'Date', 'date'], ['vendor', 'Vendor', 'vendor'], ['amount', 'Amount (₹)', 'amount'], ['billNo', 'Bill no.', 'text']],
+    dailyCash: [['date', 'Date', 'date'], ['cashAdded', 'Cash collected (₹)', 'money'], ['platforms', 'Other sales, not cash (₹)', 'plat'],
+      ['cashExpenses', 'Expenses paid from sales cash (₹)', 'money'], ['deposit', 'Deposited in bank (₹)', 'money']],
+    reimburse: [['date', 'Date', 'date'], ['amount', 'Amount received (₹)', 'amount'], ['mode', 'Received as', 'mode'], ['refNo', 'Ref / UTR no.', 'text']]
+  };
+
+  function openFix(clientId) {
+    OM.db.get('outbox', clientId).then(function (it) {
+      if (!it || it.status !== 'error') { toast('This entry is not waiting for a fix any more'); return rerenderIfLive(); }
+      var p = it.payload, fields = FIX_FIELDS[it.type] || [], bad = it.photoBad || '';
+      var err = it.lastError || '';
+      var hint = /Booklet/i.test(err) ? 'Type the number printed on this voucher, or clear the box to save it without a number.'
+        : /Daily cash for .* already saved/i.test(err) ? 'Pick the right date. If this day was already entered, close this and delete this copy. A manager can correct the saved one in History.' : '';
+      function options(list, cur) {
+        list = list.slice();
+        if (cur && list.indexOf(cur) === -1) list.unshift(cur);
+        return list.map(function (v) { return '<option' + (v === cur ? ' selected' : '') + '>' + esc(v) + '</option>'; }).join('');
+      }
+      var html = fields.map(function (f) {
+        var k = f[0], v = p[k] === undefined || p[k] === null ? '' : p[k], id = 'fx_' + k;
+        var lab = '<label for="' + id + '">' + esc(f[1]) + '</label>';
+        if (f[2] === 'date') return lab + '<input id="' + id + '" type="date" max="' + today() + '" value="' + esc(v) + '">';
+        if (f[2] === 'amount' || f[2] === 'money') return lab + '<input id="' + id + '" type="number" inputmode="decimal" step="0.01" min="0" value="' + esc(v) + '">';
+        if (f[2] === 'pay') return lab + '<select id="' + id + '">' + options(payModes(), String(v)) + '</select>';
+        if (f[2] === 'mode') return lab + '<select id="' + id + '">' + options((state.boot && state.boot.reimburseModes) || ['From cafe cash', 'Cash', 'Bank transfer', 'UPI', 'Cheque'], String(v)) + '</select>';
+        if (f[2] === 'plat') { var boxes = platInputs(v || {}, p.outletId); return boxes ? '<label>' + esc(f[1]) + '</label><div id="' + id + '">' + boxes + '</div>' : ''; }
+        if (f[2] === 'vendor') {
+          var names = ((state.boot && state.boot.lists.VENDOR) || []).filter(function (l) { return l.active && (!l.outletId || l.outletId === p.outletId); });
+          return lab + '<input id="' + id + '" list="fxVendors" autocomplete="off" value="' + esc(v) + '"><datalist id="fxVendors">' +
+            names.map(function (l) { return '<option value="' + esc(l.value) + '">'; }).join('') + '</datalist>';
+        }
+        return lab + '<input id="' + id + '" autocomplete="off" value="' + esc(v) + '">';
+      }).join('');
+      var kinds = Object.keys(it.photos || {});
+      if (it.type === 'voucher' && kinds.indexOf('voucher') === -1) kinds.unshift('voucher');
+      var urls = [];
+      var pics = kinds.map(function (k) {
+        var ph = it.photos[k], u = '';
+        if (ph && ph.blob && k !== bad && ph.mime !== 'application/pdf') { u = URL.createObjectURL(ph.blob); urls.push(u); }
+        return '<div class="fix-ph" data-kind="' + esc(k) + '">' + (u ? '<img src="' + u + '" alt="">' : '<span class="fix-ic">' + (ph && ph.blob && k !== bad ? '📄' : '⚠') + '</span>') +
+          '<span class="fix-t">' + esc(KIND_LABEL[k] || k) + '<small>' + (k === bad || !ph || !ph.blob ? 'cannot be read — add it again' : 'kept as it is') + '</small></span>' +
+          '<label class="btn sm light">Change<input type="file" hidden accept="image/*,application/pdf,.pdf"></label></div>';
+      }).join('');
+      var ov = sheet('<h2>Fix and send again</h2><p class="muted">' + esc(TYPE_LABEL[it.type]) + '</p>' +
+        (err ? '<div class="banner bad">' + esc(err) + '</div>' : '') + (hint ? '<p class="muted">' + esc(hint) + '</p>' : '') +
+        '<form id="fxF" novalidate>' + html + pics + '<div class="err" id="fxErr"></div>' +
+        '<button class="btn accent" type="submit">Save & upload</button><button class="btn light" type="button" data-x>Close</button></form>',
+      function () { urls.forEach(function (u) { URL.revokeObjectURL(u); }); });
+      var errEl = ov.querySelector('#fxErr'), fresh = {};
+      ov.querySelector('[data-x]').onclick = ov.close;
+      var first = /Booklet/i.test(err) ? '#fx_bookletNo' : /Daily cash|date/i.test(err) ? '#fx_date' : /amount/i.test(err) ? '#fx_amount' : '';
+      if (first && ov.querySelector(first)) { ov.querySelector(first).classList.add('fix-here'); if (first === '#fx_bookletNo') ov.querySelector(first).focus(); }
+
+      ov.querySelectorAll('.fix-ph').forEach(function (box) {
+        var inp = box.querySelector('input');
+        inp.onchange = function () {
+          var f = inp.files && inp.files[0];
+          if (!f) return;
+          inp.value = '';
+          errEl.textContent = '';
+          var pdf = isPdf(f);
+          if (pdf && f.size > MAX_PDF_BYTES) { errEl.textContent = 'PDF is too large (max 8 MB).'; return; }
+          (pdf ? Promise.resolve({ blob: f, mime: 'application/pdf' }) : editPhoto(f)).then(function (ph) {
+            if (!ph) return;
+            fresh[box.dataset.kind] = { blob: ph.blob, mime: ph.mime };
+            var pic = box.querySelector('img, .fix-ic');
+            if (pdf) pic.outerHTML = '<span class="fix-ic">📄</span>';
+            else { var u = URL.createObjectURL(ph.blob); urls.push(u); pic.outerHTML = '<img src="' + u + '" alt="">'; }
+            box.querySelector('small').textContent = 'new · ready';
+          }).catch(function (e) { errEl.textContent = e.message; });
+        };
+      });
+
+      ov.querySelector('#fxF').onsubmit = function (e) {
+        e.preventDefault();
+        var patch = {}, errors = [];
+        fields.forEach(function (f) {
+          var el = ov.querySelector('#fx_' + f[0]);
+          if (!el) return;
+          if (f[2] === 'plat') {
+            patch[f[0]] = readPlat(el).values;
+            if (Object.keys(patch[f[0]]).some(function (k) { return Number(patch[f[0]][k]) < 0; })) errors.push('Amounts cannot be negative.');
+            return;
+          }
+          var v = patch[f[0]] = el.value.trim();
+          if (f[2] === 'money') {
+            patch[f[0]] = v || '0';
+            if (Number(v) < 0) errors.push('Amounts cannot be negative.');
+          }
+          if (f[2] === 'amount' && !(Number(v) > 0)) errors.push('Enter an amount more than 0.');
+          if (f[2] === 'vendor' && !v) errors.push('Type a vendor.');
+          if (f[2] === 'date') { if (!v) errors.push('Pick a date.'); else if (v > today()) errors.push('Date cannot be in the future.'); }
+        });
+        var needs = it.type === 'voucher' ? 'voucher' : it.type === 'attach' ? p.kind : '';
+        var have = needs && (fresh[needs] || (needs !== bad && it.photos[needs] && it.photos[needs].blob));
+        if (needs && !have) errors.push('Add the ' + (KIND_LABEL[needs] || 'photo') + ' again.');
+        if (errors.length) { errEl.innerHTML = errors.filter(function (x, i, a) { return a.indexOf(x) === i; }).map(esc).join('<br>'); return; }
+        var btn = ov.querySelector('button[type=submit]');
+        busy(btn, true, 'Saving…');
+        OM.db.all('outbox').then(function (items) {
+          var clash = it.type === 'voucher' && patch.bookletNo && items.some(function (i) {
+            return i.clientId !== clientId && i.type === 'voucher' && i.status !== 'done' && i.payload.outletId === p.outletId &&
+              String(i.payload.bookletNo || '').toLowerCase() === patch.bookletNo.toLowerCase();
+          });
+          if (clash) throw new Error('Booklet voucher no. ' + patch.bookletNo + ' is on another entry waiting on this phone.');
+          return OM.sync.amend(clientId, function (payload, photos) {   // same clientId, so it can never be saved twice
+            Object.keys(patch).forEach(function (k) { payload[k] = patch[k]; });
+            Object.keys(photos).forEach(function (k) {                  // unreadable extra photo: send the entry without it
+              if (k === bad || !photos[k] || !photos[k].blob) delete photos[k];
+            });
+            Object.keys(fresh).forEach(function (k) { photos[k] = fresh[k]; });
+          });
+        }).then(function (ok) {
+          if (!ok) throw new Error('This entry is uploading right now. Wait a moment and look again.');
+          ov.close();
+          toast('Saved on phone ✓ Uploading…');
+          if (patch.bookletNo && patch.bookletNo !== p.bookletNo) saveFastHints(p.outletId, { bookletNo: patch.bookletNo });
+          return refreshCounts().then(function () { render(); return kickSync(false); }).then(rerenderIfLive);
+        }).catch(function (x) { busy(btn, false); errEl.textContent = x.message; });
+      };
+    }).catch(function (e) { report('fix', e); toast('Could not open this entry: ' + e.message, true); });
   }
 
   // ───────────── history ─────────────
@@ -1811,12 +2100,17 @@
   // ───────────── router ─────────────
 
   var lastRoute = '';
+  var drawing = null;      // {at, old}: when the last screen was asked for, and what was on screen before it
   function render() {
+    drawing = { at: Date.now(), old: $app.firstElementChild };
     var parts = location.hash.replace(/^#\//, '').split('/');
     var r = parts[0] || 'home';
-    OM.db.get('kv', 'token').then(function (token) {
-      if (!token || !state.boot) { if (r !== 'login') location.hash = '#/login'; return viewLogin(); }
-      if (r === 'login') { location.hash = '#/home'; r = 'home'; }
+    return OM.db.get('kv', 'token').then(function (token) {
+      if (!token || !state.boot) {
+        if (r === 'new') state.afterLogin = location.hash;      // back to the entry after login
+        return showLogin();
+      }
+      if (r === 'login') { history.replaceState(null, '', '#/home'); r = 'home'; }
       document.getElementById('tabs').hidden = false;
       document.querySelectorAll('.tabs a').forEach(function (a) { a.classList.toggle('on', a.dataset.tab === r); });
       if (location.hash !== lastRoute) { lastRoute = location.hash; window.scrollTo(0, 0); }   // a redraw keeps the scroll place
@@ -1837,16 +2131,105 @@
         if (parts[1] === 'settings') return viewAdminSettings();
       }
       return viewHome();
-    });
+    }).catch(crashed);
   }
 
+  /** navigator.onLine only knows about wifi / mobile data being on; OM.net.down is what the last call really saw. */
+  function offlineNow() { return !navigator.onLine || OM.net.down; }
   function netBanner() {
     var n = document.getElementById('net');
-    n.hidden = navigator.onLine;
-    n.textContent = 'Offline — entries are saved on this phone and upload automatically';
+    n.hidden = !offlineNow() && !state.sessionEnded;
+    n.textContent = state.sessionEnded ? 'Your session ended. Save this entry, then log in again to upload it'
+      : navigator.onLine ? 'No internet right now — entries are saved on this phone and upload automatically'
+      : 'Offline — entries are saved on this phone and upload automatically';
+  }
+
+  // ───────────── app updates ─────────────
+
+  /*
+   * The service worker keeps each version whole and waits. The page switches at a safe moment: no form, camera,
+   * sheet or PDF open, nothing typed, nothing uploading. Then it reloads once.
+   */
+  var upd = { reg: null, ready: false, asked: 0, hadWorker: false, reloadDue: false, told: false, checked: Date.now(), typedOn: null };
+  function safeToReload() {
+    return !busyScreen() && !OM.sync.busy() && upd.typedOn !== location.hash &&
+      !/^(INPUT|SELECT|TEXTAREA)$/.test((document.activeElement || {}).tagName || '');
+  }
+  /** sessionStorage that never throws (some phones block it). */
+  function tabNote(key, value) {
+    try {
+      if (value === undefined) return sessionStorage.getItem(key);
+      if (value === null) sessionStorage.removeItem(key); else sessionStorage.setItem(key, value);
+    } catch (e) { /* blocked */ }
+    return null;
+  }
+  function reloadedLately() { return Date.now() - Number(tabNote('omReloaded') || 0) < 30000; }
+  /** Runs every few seconds and after each screen change: does what had to wait for a safe moment. */
+  function whenFree() {
+    if (state.sessionEnded && !busyScreen()) return showLogin();
+    if (!upd.ready && !upd.reloadDue) return;
+    if (!safeToReload() || reloadedLately()) {
+      if (!upd.told && busyScreen()) { upd.told = true; toast('New version ready. It opens after you finish here.'); }
+      return;
+    }
+    if (upd.reloadDue) {
+      upd.reloadDue = false;
+      tabNote('omReloaded', String(Date.now()));
+      tabNote('omUpdated', '1');
+      location.reload();
+    } else if (upd.reg && upd.reg.waiting && Date.now() - upd.asked > 15000) {
+      upd.asked = Date.now();
+      toast('Updating the app…');
+      upd.reg.waiting.postMessage('skipWaiting');      // → controllerchange → reload
+    }
+  }
+  function checkUpdate() {
+    if (!upd.reg || !navigator.onLine || Date.now() - upd.checked < 30 * 60000) return;
+    upd.checked = Date.now();
+    upd.reg.update().catch(function () {});
+  }
+  function watchUpdates() {
+    var sw = navigator.serviceWorker;
+    upd.hadWorker = !!sw.controller;
+    sw.addEventListener('controllerchange', function () {
+      if (!upd.hadWorker) { upd.hadWorker = true; return; }      // first install: this page is already the right version
+      upd.ready = false;
+      upd.reloadDue = true;
+      whenFree();
+    });
+    document.addEventListener('input', function (e) { if ($app.contains(e.target)) upd.typedOn = location.hash; }, true);
+    // updateViaCache none: always ask the server whether there is a new version.
+    sw.register('sw.js', { updateViaCache: 'none' }).then(function (reg) {
+      upd.reg = reg;
+      function ready() { if (reg.waiting && sw.controller) { upd.ready = true; whenFree(); } }
+      reg.addEventListener('updatefound', function () {
+        var w = reg.installing;
+        if (w) w.addEventListener('statechange', function () { if (w.state === 'installed') ready(); });
+      });
+      ready();
+      reg.update().catch(function () {});
+    }).catch(function (e) { console.warn('SW failed', e); });
+    if (tabNote('omUpdated')) { tabNote('omUpdated', null); toast('App updated ✓'); }
   }
 
   // ───────────── start ─────────────
+
+  /**
+   * The camera screen leaves kv cameraOpen = {at, how, type, outletId, hash} while the camera is open. Still there at
+   * start-up = Android closed the browser meanwhile. Reports it and returns the form to go back to.
+   */
+  function cameraLeft(c) {
+    if (!c) return '';
+    OM.db.del('kv', 'cameraOpen').catch(function () {});
+    var at = typeof c.at === 'number' ? c.at : Date.parse(c.at);
+    if (!(Math.abs(Date.now() - at) < 30 * 60000)) return '';
+    var safe = function (v) { return String(v || '?').replace(/[^\w-]/g, '').slice(0, 20); };
+    report('killed-in-camera', { message: 'Browser was closed while the camera was open (' + safe(c.how) + ', ' + safe(c.type) + ')' });
+    var m = /^#\/new\/(\w+)$/.exec(String(c.hash || ''));
+    if (!m || !Object.prototype.hasOwnProperty.call(FORMS, m[1])) return '';
+    if (activeOutlets().some(function (o) { return o.id === c.outletId; })) setOutlet(c.outletId);
+    return m[0];
+  }
 
   function start() {
     var params = new URLSearchParams(location.search);
@@ -1859,41 +2242,80 @@
       }
       history.replaceState(null, '', location.pathname + location.hash);
     }
-    Promise.all([setServer, OM.db.get('kv', 'boot'), OM.db.get('kv', 'outletId')]).then(function (r) {
-      state.boot = r[1] || null;
-      state.outletId = r[2] || '';
-      if (state.boot) saveBoot(state.boot);
-      return refreshCounts();
+    OM.net.onchange = netBanner;
+    // Only this phone's storage is read before the first screen; the server is asked afterwards.
+    Promise.all([OM.db.get('kv', 'boot'), OM.db.get('kv', 'outletId'), OM.db.get('kv', 'cameraOpen'), refreshCounts(), setServer]).then(function (r) {
+      state.boot = r[0] || null;
+      state.outletId = r[1] || '';
+      if (state.boot && !activeOutlets().some(function (o) { return o.id === state.outletId; })) setOutlet((activeOutlets()[0] || {}).id || '');
+      var back = cameraLeft(r[2]);
+      if (back) {
+        history.replaceState(null, '', back);
+        toast('The phone closed the app while the camera was open. Please check this entry and add the photo.');
+      }
+      OM.started = true;
+      (OM.early || []).forEach(function (e) { report('load', e); });
+      return render();
     }).then(function () {
-      render();
-      OM.db.get('kv', 'token').then(function (t) { if (t) { refreshBoot().then(function (changed) { if (changed) rerenderIfLive(); }); kickSync(false); } });
-      OM.sync.prune();
+      OM.db.get('kv', 'token').then(function (t) {
+        if (!t) return;
+        refreshBoot().then(function (changed) { if (changed) rerenderIfLive(); });
+        kickSync(false);
+      });
+      OM.sync.prune().catch(function () {});
     }).catch(function (e) {
-      $app.innerHTML = '<div class="card banner bad">This browser blocked offline storage (' + esc(e.message) + '). Open the link in Chrome or Safari, not in private mode.</div>';
+      OM.started = true;
+      $app.innerHTML = '<div class="card crash"><h2>Phone storage problem</h2><p>The app could not open its storage on this phone (' + esc(e && e.message || e) + ').</p>' +
+        '<button type="button" class="btn accent" id="dbRetry">↻ Try again</button>' +
+        '<p class="muted">If it stays, open the link in Chrome or Safari, not in private mode.</p></div>';
+      document.getElementById('dbRetry').onclick = function () { OM.reload(false); };
     });
 
     if ('serviceWorker' in navigator) {
-      navigator.serviceWorker.register('sw.js').catch(function (e) { console.warn('SW failed', e); });
+      watchUpdates();
       navigator.serviceWorker.addEventListener('message', function (e) {
-        if (e.data && e.data.type === 'synced') {
-          if (e.data.summary && e.data.summary.sent) markDirty();
-          refreshCounts().then(rerenderIfLive);
-        }
+        if (!e.data || e.data.type !== 'synced') return;
+        var s = e.data.summary || {}, before = state.pending + '|' + state.failed;
+        if (s.sent) markDirty();
+        if (s.failed) toast(s.failed + ' could not be saved — open Uploads to fix', true);
+        refreshCounts().then(function () {
+          if (s.sent || s.failed || before !== state.pending + '|' + state.failed) rerenderIfLive();   // nothing new: no redraw
+        });
       });
       navigator.serviceWorker.ready.then(function (reg) {
         if (reg.periodicSync) reg.periodicSync.register('om-outbox', { minInterval: 15 * 60000 }).catch(function () {});
       });
     }
-    if (navigator.storage && navigator.storage.persist) navigator.storage.persist();
+    checkStorage();
 
-    window.addEventListener('hashchange', render);
-    window.addEventListener('online', function () { netBanner(); kickSync(true); });
+    window.addEventListener('hashchange', function () { upd.typedOn = null; render().then(whenFree); });
+    window.addEventListener('online', function () { OM.net.down = false; netBanner(); kickSync('net'); checkUpdate(); });
     window.addEventListener('offline', netBanner);
-    document.addEventListener('visibilitychange', function () { if (!document.hidden && navigator.onLine) kickSync(false); });
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden || !navigator.onLine) return;
+      kickSync(false); checkUpdate(); whenFree();
+    });
     window.addEventListener('beforeinstallprompt', function (e) { e.preventDefault(); state.installPrompt = e; rerenderIfLive(); });
     window.addEventListener('appinstalled', function () { state.installPrompt = null; toast('Installed ✓ Open it from your home screen'); rerenderIfLive(); });
-    setInterval(function () { if (navigator.onLine) kickSync(false); }, 60000);
+    setInterval(function () {
+      if (!navigator.onLine || document.hidden) return;
+      kickSync(false); checkUpdate();
+      // The banner says "no internet": look again, so that it goes away by itself.
+      if (OM.net.down && state.boot && !document.getElementById('loginForm')) refreshBoot();
+    }, 60000);
+    setInterval(whenFree, 5000);
     netBanner();
+  }
+
+  /** Asks the phone not to clear our storage, and notes whether it agreed and whether space is running out. */
+  function checkStorage() {
+    var st = navigator.storage;
+    if (!st || !st.persist) return;
+    Promise.all([st.persist(), st.estimate ? st.estimate() : {}]).then(function (r) {
+      var free = r[1].quota ? r[1].quota - (r[1].usage || 0) : null;
+      state.storage = { kept: !!r[0], freeMB: free === null ? null : Math.round(free / 1048576), low: free !== null && free < 30 * 1048576 };
+      return OM.db.put('kv', state.storage, 'storage');
+    }).catch(function () {});
   }
 
   // Shared with the other screen files (js/pdfs.js, js/dash.js, …), which register screens in OM.views[route].
@@ -1901,6 +2323,9 @@
     bindOutletPicker: bindOutletPicker, outlet: outlet, activeOutlets: activeOutlets, isAdmin: isAdmin, isManager: isManager,
     salesCashCafe: salesCashCafe, apiError: apiError, logout: logout, isFresh: isFresh, markDirty: markDirty, skeleton: skeleton,
     freshNote: freshNote, loadError: loadError, pdfProgress: pdfProgress, render: render, kickSync: kickSync, refreshCounts: refreshCounts };
+
+  OM.ui.report = report;       // OM.ui.report('camera', err) queues a fault for the server
+  OM.ui.busyScreen = busyScreen;
 
   start();
 })();
