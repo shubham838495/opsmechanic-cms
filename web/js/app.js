@@ -153,26 +153,11 @@
 
   // ───────────── photo capture + compression ─────────────
 
-  /** Shrinks a camera photo to ≤1600px JPEG (~150–400 KB) so it uploads fast on slow internet. */
+  /** Shrinks a photo to ≤1600px JPEG (~150–400 KB) so it uploads fast on slow internet. Always settles. */
   function compress(file) {
-    var MAX = 1600;
-    return new Promise(function (resolve, reject) {
-      var url = URL.createObjectURL(file);
-      var img = new Image();
-      img.onload = function () {
-        var scale = Math.min(1, MAX / Math.max(img.naturalWidth, img.naturalHeight));
-        var w = Math.round(img.naturalWidth * scale), h = Math.round(img.naturalHeight * scale);
-        var c = document.createElement('canvas');
-        c.width = w; c.height = h;
-        c.getContext('2d').drawImage(img, 0, 0, w, h);
-        URL.revokeObjectURL(url);
-        c.toBlob(function (b) {
-          if (!b) return reject(new Error('Could not process the photo. Try again.'));
-          resolve({ blob: b, mime: 'image/jpeg', w: w, h: h });
-        }, 'image/jpeg', 0.72);
-      };
-      img.onerror = function () { URL.revokeObjectURL(url); reject(new Error('This file is not a photo the phone can read.')); };
-      img.src = url;
+    return OM.photo.decode(file, 1600).then(function (c) {
+      var w = c.width, h = c.height;
+      return OM.photo.toJpeg(c, 0.72).then(function (b) { return { blob: b, mime: 'image/jpeg', w: w, h: h }; });
     });
   }
 
@@ -190,46 +175,80 @@
   var MAX_PDF_BYTES = 8 * 1024 * 1024;
   function isPdf(f) { return f.type === 'application/pdf' || /\.pdf$/i.test(f.name || ''); }
 
-  function bindPhotos(photos) {
-    $app.querySelectorAll('[data-cam]').forEach(function (b) {
-      b.onclick = function () { $app.querySelector('[data-file-cam="' + b.dataset.cam + '"]').click(); };
+  /**
+   * Photo buttons of the open form. `ctx`: {type, outletId, before(), busy(on), changed()}.
+   * Returns {show(key)} to draw a photo that is already in `photos` (a restored draft).
+   */
+  function bindPhotos(photos, ctx) {
+    var form = document.getElementById('entry'), urls = {}, working = false;
+    function box(key) { return form.querySelector('#ph-' + key + ' .prev'); }
+    function drop(key) { if (urls[key]) { URL.revokeObjectURL(urls[key]); delete urls[key]; } }
+    function show(key, err) {
+      var p = photos[key], kb = p ? Math.round(p.blob.size / 1024) + ' KB · ready' : '';
+      drop(key);
+      if (p && p.mime !== 'application/pdf') urls[key] = URL.createObjectURL(p.blob);
+      box(key).innerHTML = (!p ? '' : urls[key] ? '<img src="' + urls[key] + '" alt=""><div class="meta">' + kb + '</div>'
+        : '<div class="doc">📄</div><div class="meta">' + esc(p.name || 'document.pdf') + ' · ' + kb + '</div>') +
+        (err ? '<div class="err">' + esc(err) + '</div>' : '');
+    }
+    function use(key, f) {
+      if (working) return;
+      if (isPdf(f) && f.size > MAX_PDF_BYTES) return show(key, 'PDF is too large (max 8 MB).');
+      working = true;
+      ctx.busy(true);
+      drop(key);
+      box(key).innerHTML = '<div class="meta">Processing…</div>';
+      (isPdf(f) ? readPdf(f) : editPhoto(f)).then(function (p) {
+        if (p) photos[key] = p;               // null = crop cancelled: keep what was there
+        show(key);
+        if (p) ctx.changed();
+      }).catch(function (e) { show(key, e.message || 'Could not process the photo. Try again.'); })
+        .then(function () { working = false; ctx.busy(false); });
+    }
+    function onTap(attr, go) {
+      form.querySelectorAll('[data-' + attr + ']').forEach(function (b) {
+        b.onclick = function () {
+          if (working) return;
+          ctx.before();
+          go(b.dataset[attr], form.querySelector('[data-file-' + attr + '="' + b.dataset[attr] + '"]'));
+        };
+      });
+    }
+    var who = { type: ctx.type, outletId: ctx.outletId };
+    onTap('cam', function (key, input) {
+      OM.camera.take({ title: key === 'voucher' ? 'Voucher photo' : key === 'bill' ? 'Bill photo' : 'Take photo', input: input, type: who.type, outletId: who.outletId })
+        .then(function (blob) { if (blob && document.contains(form)) use(key, blob); });
     });
-    $app.querySelectorAll('[data-gal]').forEach(function (b) {
-      b.onclick = function () { $app.querySelector('[data-file-gal="' + b.dataset.gal + '"]').click(); };
-    });
-    $app.querySelectorAll('[data-doc]').forEach(function (b) {
-      b.onclick = function () { $app.querySelector('[data-file-doc="' + b.dataset.doc + '"]').click(); };
-    });
-    $app.querySelectorAll('input[type=file]').forEach(function (inp) {
+    onTap('gal', function (key, input) { OM.camera.pick(input, who); });
+    onTap('doc', function (key, input) { OM.camera.pick(input, who); });
+    form.querySelectorAll('input[type=file]').forEach(function (inp) {
       inp.onchange = function () {
-        var key = inp.dataset.fileCam || inp.dataset.fileGal || inp.dataset.fileDoc;
+        OM.camera.arrived();
         var f = inp.files && inp.files[0];
-        if (!f) return;
-        var box = document.querySelector('#ph-' + key + ' .prev');
         inp.value = '';
-        if (isPdf(f)) {
-          if (f.size > MAX_PDF_BYTES) { box.innerHTML = '<div class="err">PDF is too large (max 8 MB).</div>'; return; }
-          photos[key] = { blob: f, mime: 'application/pdf' };
-          box.innerHTML = '<div class="doc">📄</div><div class="meta">' + esc(f.name || 'document.pdf') + ' · ' +
-            Math.round(f.size / 1024) + ' KB · ready</div>';
-          return;
-        }
-        var before = box.innerHTML;
-        box.innerHTML = '<div class="meta">Processing…</div>';
-        editPhoto(f).then(function (p) {
-          if (!p) { box.innerHTML = before; return; }   // crop cancelled: keep what was there
-          photos[key] = p;
-          var u = URL.createObjectURL(p.blob);
-          box.innerHTML = '<img src="' + u + '" alt=""><div class="meta">' + Math.round(p.blob.size / 1024) + ' KB · ready</div>';
-        }, function (e) { box.innerHTML = '<div class="err">' + esc(e.message) + '</div>'; });
+        if (f) use(inp.dataset.fileCam || inp.dataset.fileGal || inp.dataset.fileDoc, f);
       };
+    });
+    window.addEventListener('hashchange', function () { Object.keys(urls).forEach(drop); }, { once: true });
+    return { show: show };
+  }
+
+  /** Copies a picked PDF into memory (≤ 8 MB): Android can take away access to the original file later. */
+  function readPdf(f) {
+    return new Promise(function (resolve, reject) {
+      var r = new FileReader();
+      r.onload = function () { resolve({ blob: new Blob([r.result], { type: 'application/pdf' }), mime: 'application/pdf', name: f.name || '' }); };
+      r.onerror = function () { reject(new Error('The PDF could not be read. Download it to the phone first, then pick it again.')); };
+      r.readAsArrayBuffer(f);
     });
   }
 
   /** Photo → crop/rotate screen → small JPEG. Falls back to plain shrinking if the cropper can't run. */
   function editPhoto(f) {
-    if (OM.crop) return OM.crop(f).catch(function () { return compress(f); });
-    return compress(f);
+    return OM.crop(f).catch(function (e) {
+      if (e && e.unreadable) throw e;        // the file itself is bad: trying again would only fail again
+      return compress(f);
+    });
   }
 
   // ───────────── add a missing photo to a saved entry ─────────────
@@ -499,41 +518,49 @@
       '<input type="file" hidden accept="image/*" data-i="gal">' +
       '<input type="file" hidden accept="image/*,application/pdf,.pdf" data-i="doc"><div class="err" id="sheetErr"></div></div>';
     document.body.appendChild(ov);
-    function close() { ov.remove(); }
+    var working = false, errEl = ov.querySelector('#sheetErr'), who = { type: 'attach', outletId: outletId };
+    function close() { window.removeEventListener('hashchange', close); ov.remove(); }
+    window.addEventListener('hashchange', close);
+    function use(f) {
+      if (working || !document.contains(ov)) return;
+      if (isPdf(f) && f.size > MAX_PDF_BYTES) { errEl.textContent = 'PDF is too large (max 8 MB).'; return; }
+      working = true;
+      ov.classList.add('working');
+      errEl.textContent = '';
+      (isPdf(f) ? readPdf(f) : editPhoto(f)).then(function (p) {
+        if (!p) return;
+        var payload = { clientId: OM.uuid(), recordType: recordType, recordId: recordId, kind: kind, outletId: outletId,
+          date: today(), createdAt: nowIso(), label: KIND_LABEL[kind] + ' → ' + recordId };
+        var stored = {};
+        stored[kind] = { blob: p.blob, mime: p.mime };
+        return OM.sync.enqueue('attach', payload, stored).then(function () {
+          close();
+          state.attaching = state.attaching || {};
+          state.attaching[recordId + '|' + kind] = true;
+          toast('Saved on phone ✓ Uploading…');
+          if (after) after();
+          refreshCounts().then(function () { kickSync(false); });
+        });
+      }).catch(function (e) { errEl.textContent = e.message || 'Could not add the photo. Try again.'; })
+        .then(function () { working = false; ov.classList.remove('working'); });
+    }
     ov.addEventListener('click', function (e) {
+      if (working) return;
       if (e.target === ov) return close();
       var b = e.target.closest('[data-s]');
       if (!b) return;
       if (b.dataset.s === 'x') return close();
-      ov.querySelector('[data-i="' + b.dataset.s + '"]').click();
+      errEl.textContent = '';
+      var inp = ov.querySelector('[data-i="' + b.dataset.s + '"]');
+      if (b.dataset.s !== 'cam') return OM.camera.pick(inp, who);
+      OM.camera.take({ title: 'Add ' + KIND_LABEL[kind], input: inp, type: who.type, outletId: who.outletId }).then(function (blob) { if (blob) use(blob); });
     });
     ov.querySelectorAll('input[type=file]').forEach(function (inp) {
       inp.onchange = function () {
+        OM.camera.arrived();
         var f = inp.files && inp.files[0];
-        if (!f) return;
-        var errEl = ov.querySelector('#sheetErr');
-        var ready;
-        if (isPdf(f)) {
-          if (f.size > MAX_PDF_BYTES) { errEl.textContent = 'PDF is too large (max 8 MB).'; return; }
-          ready = Promise.resolve({ blob: f, mime: 'application/pdf' });
-        } else {
-          ready = editPhoto(f);
-        }
-        ready.then(function (p) {
-          if (!p) return;
-          close();
-          var payload = { clientId: OM.uuid(), recordType: recordType, recordId: recordId, kind: kind, outletId: outletId,
-            date: today(), createdAt: nowIso(), label: KIND_LABEL[kind] + ' → ' + recordId };
-          var stored = {};
-          stored[kind] = { blob: p.blob, mime: p.mime };
-          return OM.sync.enqueue('attach', payload, stored).then(function () {
-            state.attaching = state.attaching || {};
-            state.attaching[recordId + '|' + kind] = true;
-            toast('Saved on phone ✓ Uploading…');
-            if (after) after();
-            return refreshCounts().then(function () { kickSync(false); });
-          });
-        }).catch(function (e) { errEl.textContent = e.message; });
+        inp.value = '';
+        if (f) use(f);
       };
     });
   }
@@ -843,21 +870,30 @@
     });
 
     $app.innerHTML = header(cfg.title, { back: '#/home' }) +
+      '<div class="banner draft-note" id="draftNote" hidden><span></span><button type="button" class="btn sm light" id="draftFresh">Start fresh</button></div>' +
       '<form class="card" id="entry" novalidate>' + body +
       '<div id="formErr" class="err"></div>' +
       '<button class="btn accent" type="submit" data-next="0">Save</button>' +
       (type === 'voucher' || type === 'dueBill' || isBill ? '<button class="btn light" type="submit" data-next="1" style="margin-top:8px">Save & add next ➜</button>' : '') +
       '<p class="muted center">Saves on this phone instantly. Uploads by itself when internet is available.</p></form>';
 
-    var photos = {};
-    bindPhotos(photos);
+    var form = document.getElementById('entry');
+    var photos = {}, clientId = OM.uuid(), draft = null, typed = false, processing = false, saving = false;
+    function lockSave() { form.querySelectorAll('button[type=submit]').forEach(function (b) { b.disabled = processing || saving; }); }
+    var photoUi = bindPhotos(photos, {
+      type: type, outletId: o.id,
+      before: function () { draft.now(); },            // the phone may close the page while a camera or picker is open
+      changed: function () { typed = true; draft.now(); },
+      busy: function (on) { processing = on; lockSave(); }
+    });
+    function setPaid(on) {
+      paidNow = state.billPaid = on;
+      $app.querySelectorAll('#paySeg [data-pay]').forEach(function (x) { x.classList.toggle('on', (x.dataset.pay === '1') === on); });
+      $app.querySelectorAll('.paidOnly').forEach(function (e) { e.hidden = !on; });
+      $app.querySelectorAll('.dueOnly').forEach(function (e) { e.hidden = on; });
+    }
     $app.querySelectorAll('#paySeg [data-pay]').forEach(function (b) {
-      b.onclick = function () {
-        paidNow = state.billPaid = b.dataset.pay === '1';
-        $app.querySelectorAll('#paySeg [data-pay]').forEach(function (x) { x.classList.toggle('on', x === b); });
-        $app.querySelectorAll('.paidOnly').forEach(function (e) { e.hidden = !paidNow; });
-        $app.querySelectorAll('.dueOnly').forEach(function (e) { e.hidden = paidNow; });
-      };
+      b.onclick = function () { setPaid(b.dataset.pay === '1'); draft.now(); };
     });
     var fast = { lastBooklet: '', vendors: {} };
     var vSel = document.getElementById('vendor');
@@ -895,23 +931,52 @@
       dEl.addEventListener('change', showHint);
       showHint();
     }
+
+    // Autosave, and bring back what was being filled when the page was closed.
+    var uid = state.boot.user.id;
+    draft = OM.draft.watch({ form: form, type: type, outletId: o.id, userId: uid, clientId: clientId, photos: photos,
+      paid: isBill ? function () { return paidNow; } : null });
+    form.addEventListener('input', function () { typed = true; });
+    document.getElementById('draftFresh').onclick = function () {
+      if (saving || processing) return;
+      draft.clear().then(function () { if (document.contains(form)) { viewForm(type); window.scrollTo(0, 0); } });
+    };
+    var restored = OM.draft.load(type, o.id, uid).then(function (d) {
+      if (!d || typed || !document.contains(form)) return false;
+      OM.draft.apply(form, d);
+      if (isBill && typeof d.paid === 'boolean') setPaid(d.paid);
+      clientId = d.clientId;
+      Object.keys(d.photos || {}).forEach(function (k) {
+        if (d.photos[k] && d.photos[k].blob && form.querySelector('#ph-' + k)) { photos[k] = d.photos[k]; photoUi.show(k); }
+      });
+      draft.adopt(d);
+      var note = document.getElementById('draftNote');
+      note.querySelector('span').innerHTML = '<b>Restored what you were filling</b><small>Saved ' + esc(ago(new Date(d.savedAt).toISOString())) + '</small>';
+      note.hidden = false;
+      if (type === 'dailyCash') showHint();
+      return true;
+    }).catch(function (e) { console.warn('Draft not restored', e); return false; });
+
     if (type === 'voucher' || isBill) {
-      loadFastHints(o.id).then(function (f) {
+      Promise.all([loadFastHints(o.id), restored]).then(function (r) {
+        var f = r[0];
         fast = f;
-        var bn = document.getElementById('bookletNo');
-        if (bn && f.lastBooklet) {
-          bn.value = nextBooklet(f.lastBooklet);
+        var bn = form.querySelector('#bookletNo');
+        if (bn && f.lastBooklet && document.contains(form)) {
+          draft.expect('bookletNo', nextBooklet(f.lastBooklet));
+          if (!r[1] && !bn.value) bn.value = nextBooklet(f.lastBooklet);      // what was typed or restored wins
           document.getElementById('bookletHint').textContent = 'Last used: ' + f.lastBooklet + ' · change if your booklet shows a different number';
         }
       });
     }
 
-    document.getElementById('entry').onsubmit = function (ev) {
+    form.onsubmit = function (ev) {
       ev.preventDefault();
+      if (saving || processing) return;
       var errBox = document.getElementById('formErr');
       errBox.textContent = '';
       function val(id) { var el = document.getElementById(id); return el ? el.value.trim() : ''; }
-      var payload = { clientId: OM.uuid(), outletId: o.id, date: val('date'), createdAt: nowIso() };
+      var payload = { clientId: clientId, outletId: o.id, date: val('date'), createdAt: nowIso() };   // same id on every try: never saved twice
       var kind = isBill ? (paidNow ? 'voucher' : 'dueBill') : type;   // what is actually saved
       var errors = [];
       if (!payload.date) errors.push('Pick a date.');
@@ -956,19 +1021,21 @@
 
       var btn = ev.target.querySelector('button[type=submit][data-next="' + (nextFlag ? 1 : 0) + '"]') || ev.target.querySelector('button[type=submit]');
       var goNext = nextFlag;
+      saving = true;
       busy(btn, true, 'Saving…');
+      lockSave();
       var stored = {};
       var slots = FORMS[kind].photos.map(function (p) { return p[0]; });   // a due bill has no voucher photo
       Object.keys(photos).forEach(function (k) { if (slots.indexOf(k) !== -1) stored[k] = { blob: photos[k].blob, mime: photos[k].mime }; });
       // A booklet number waiting on this phone must not be typed twice either.
       var dupCheck = payload.bookletNo ? OM.db.all('outbox').then(function (items) {
         var clash = items.filter(function (i) {
-          return i.type === 'voucher' && i.status !== 'done' && i.payload.outletId === o.id &&
+          return i.type === 'voucher' && i.status !== 'done' && i.clientId !== clientId && i.payload.outletId === o.id &&
             String(i.payload.bookletNo || '').toLowerCase() === payload.bookletNo.toLowerCase();
         })[0];
         if (clash) throw new Error('Booklet voucher no. ' + payload.bookletNo + ' is already saved on this phone (waiting to upload).');
       }) : Promise.resolve();
-      dupCheck.then(function () { return OM.sync.enqueue(kind, payload, stored); }).then(function () {
+      dupCheck.then(function () { return OM.sync.enqueue(kind, payload, stored); }).then(function () { return draft.clear(); }).then(function () {
         return kind === 'voucher' ? saveFastHints(o.id, payload) : null;
       }).then(function () {
         toast((isBill ? (kind === 'voucher' ? 'Paid voucher' : 'Due bill') + ' saved' : 'Saved') + ' on phone ✓ Uploading…');
@@ -994,6 +1061,8 @@
         });
       }).catch(function (e) {
         busy(btn, false);
+        saving = false;
+        lockSave();
         errBox.textContent = /Booklet/.test(e.message) ? e.message : 'Could not save on this phone: ' + e.message + '. Free some storage and try again.';
       });
     };
