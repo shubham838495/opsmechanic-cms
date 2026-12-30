@@ -18,6 +18,7 @@ node test/backend.test.js          # all backend checks (Code.gs run against tes
 node test/e2e.js                   # browser flow (offline save → online → uploaded); needs Playwright installed
 node test/photo.e2e.js             # in-app camera, crop, form drafts
 node test/ui.e2e.js                # home dashboard, PDF record (stubbed server answers)
+node test/reliability.e2e.js       # storage, uploads, app updates, login, crash card
 node test/integration.e2e.js       # the same screens against the real Code.gs on the mock
 node test/pdf-layout.js            # prints sample PDFs on A4 and Letter: one page per entry with photos
 node -e "new Function(require('fs').readFileSync('web/js/app.js','utf8'))"   # quick syntax check of the app
@@ -38,7 +39,7 @@ diff <(sed 's/\r//' backend/Code.gs) <(sed 's/\r//' backend/Code.personal.gs) | 
 
 ## Deploying
 
-- **Web:** commit and push to `main`. The GitHub Action tests and publishes in about a minute. **Bump the `VERSION` string in `web/sw.js`** on every web change (`om-cms-vN`), or phones keep the old cached shell. Also bump `APP_VERSION` in `web/js/app.js` for user-visible releases.
+- **Web:** commit and push to `main`. The GitHub Action tests and publishes in about a minute. **Bump the `VERSION` string in `web/sw.js`** on every web change (`om-cms-vN`): each version is downloaded and served as a whole, so without a bump phones never get the change. Also bump `APP_VERSION` in `web/js/app.js` for user-visible releases.
 - **Backend:**
   1. Paste `Code.personal.gs` into the Apps Script editor and save.
   2. Go to Deploy → Manage deployments → edit (pencil) → Version: *New version* → Deploy.
@@ -86,7 +87,7 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
 - **Expense mode** (`Outlets.Expense_From`, `expenseFrom_`): `IMPREST` (default) or `SALES_CASH`. Sales-cash cafés default bills to payment mode `Sales cash` (not an imprest mode), hide the imprest screens, and get only the banking block in the register sheet. Money spent from sales cash is typed on daily cash as `Cash_Expenses`; bills marked `Sales cash` do not change any balance themselves.
 - **Cancelled entries** (`cancelRecord_`, ADMIN/MANAGER): the row stays with text in its `Cancelled` column and is logged. Every total, balance, history, hint and duplicate check reads entries through `liveAll_`, never `readAll_`; Accounts shows them only with status `cancelled`.
 - **Expense head** = `Category || Vendor_Name || 'Other'`. Category is optional.
-- **Booklet numbers** (`Booklet_No`) are optional and unique per outlet. The server rejects repeats. The app suggests the next number from `bootstrap.hints`.
+- **Booklet numbers** (`Booklet_No`) are optional and unique per outlet. The server rejects repeats. The app suggests the next number from `bootstrap.hints` (all phones); a phone's own last number counts only while the server cannot know it yet (`loadFastHints`).
 
 **Reports.**
 - `accounts_` returns filtered rows: type all/vouchers/bills, `status` all/paid/unpaid (vouchers count as paid), vendor, and the `q` search.
@@ -108,6 +109,7 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
 - Take the script lock with `lock_()` / `unlock_()`, and write rows only with `appendObj_`, `updateRow_` and `deleteRow_`. A request remembers the sheets it has read (`MEMO_`); these helpers forget what changed. After waiting for another run without the lock, call `forget_(sheet)`.
 - Photos are taken with the in-app camera (`web/js/camera.js`): the phone's own camera app pushes Chrome out of memory on cheap phones and the form was lost. `web/js/draft.js` keeps a half-filled form so it comes back after a crash.
 - Screen files (`dash.js`, `pdfs.js`) load before `app.js`: read `OM.ui` inside functions, never at load time. New files must also go in the `SHELL` list in `web/sw.js`.
+- A new app version reloads the page only at a safe moment: no form or overlay open, nothing uploading. Full-screen layers must be `position: fixed` direct children of `<body>` and be removed when closed, or updates wait for ever.
 - Every value written goes through `cellText_`, which puts an apostrophe before text starting with `=`, `+`, `-` or `@` so Sheets keeps it as text and never runs it as a formula. `unquote_` takes the apostrophe off again in `readAll_`, `findById_` and `findByClientId_`. Read rows through those functions, not with raw `getValues`.
 - Outbox entries record who saved them (`owner`). `OM.sync.run` uploads only the logged-in user's entries, so on a shared phone nothing is sent under the next person's login.
 - Sheets turns IDs like `54460` and dates into numbers or Dates unless the column is listed in `TEXT_COLUMNS`. `readAll_` and `fmtDate_` normalise dates to `yyyy-MM-dd` strings, and all date comparisons are string comparisons.

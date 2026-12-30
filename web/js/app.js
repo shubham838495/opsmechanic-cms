@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.5.1';
+  var APP_VERSION = '1.6.0';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -937,7 +937,8 @@
         .then(function (res) {
           var before = state.boot && state.boot.user.id;
           if (before && before !== res.bootstrap.user.id) { acc = null; state.afterLogin = ''; }   // someone else: do not carry their screens over
-          return OM.db.put('kv', res.token, 'token').then(function () { return saveBoot(res.bootstrap); });
+          return OM.db.put('kv', res.token, 'token').then(function () { return saveBoot(res.bootstrap); })
+            .then(function () { return OM.db.put('kv', Date.now(), 'bootAt'); });
         })
         .then(function () {
           var to = state.afterLogin || '#/home';
@@ -969,9 +970,10 @@
   function refreshBoot() {
     if (bootJob) { bootAgain = true; return bootJob; }
     var old = state.boot ? JSON.stringify(state.boot) : '';
+    var askedAt = Date.now();
     bootJob = OM.api.call('bootstrap', {}).then(function (b) {
       var changed = JSON.stringify(b) !== old;
-      return (changed ? saveBoot(b) : Promise.resolve()).then(function () { return changed; });
+      return (changed ? saveBoot(b) : Promise.resolve()).then(function () { return OM.db.put('kv', askedAt, 'bootAt'); }).then(function () { return changed; });
     }).catch(function (e) {
       if (e instanceof OM.api.ApiError && e.code === 'AUTH') logout(true);
       return false;
@@ -1018,12 +1020,18 @@
     return m[1] + n;
   }
 
-  /** Server hints (from all phones) with this phone's own recent entries on top. */
+  /**
+   * Server hints (from all phones) with this phone's own recent entries on top. The last booklet number is the
+   * server's, because another phone may have used the next ones; this phone's own only while the server
+   * cannot know it yet (still waiting to upload, or saved after the server was last asked).
+   */
   function loadFastHints(outletId) {
     var srv = (state.boot && state.boot.hints && state.boot.hints[outletId]) || { lastBooklet: '', vendors: {} };
-    return OM.db.get('kv', 'fast').then(function (all) {
-      var mine = (all || {})[outletId] || { lastBooklet: '', vendors: {} };
-      return { lastBooklet: mine.lastBooklet || srv.lastBooklet || '',
+    return Promise.all([OM.db.get('kv', 'fast'), OM.db.get('kv', 'bootAt'), OM.db.all('outbox')]).then(function (x) {
+      var mine = (x[0] || {})[outletId] || { lastBooklet: '', vendors: {} };
+      var waiting = x[2].some(function (i) { return i.status !== 'done' && i.status !== 'error' && i.payload.outletId === outletId && i.payload.bookletNo === mine.lastBooklet; });
+      var ownIsNewer = waiting || (mine.at || 0) >= (x[1] || 0);
+      return { lastBooklet: (ownIsNewer && mine.lastBooklet) || srv.lastBooklet || mine.lastBooklet || '',
                vendors: Object.assign({}, srv.vendors || {}, mine.vendors || {}) };
     });
   }
@@ -1032,7 +1040,7 @@
     return OM.db.get('kv', 'fast').then(function (all) {
       all = all || {};
       var h = all[outletId] = all[outletId] || { lastBooklet: '', vendors: {} };
-      if (p.bookletNo) h.lastBooklet = p.bookletNo;
+      if (p.bookletNo) { h.lastBooklet = p.bookletNo; h.at = Date.now(); }
       if (p.vendor) h.vendors[p.vendor] = { category: p.category || '', paymentMode: p.paymentMode || '', description: p.description || '' };
       return OM.db.put('kv', all, 'fast');
     }).catch(function () {});
@@ -1208,16 +1216,23 @@
     }).catch(function (e) { console.warn('Draft not restored', e); return false; });
 
     if (type === 'voucher' || isBill) {
-      Promise.all([loadFastHints(o.id), restored]).then(function (r) {
+      var suggested = '';
+      var suggest = function (r) {
         var f = r[0];
         fast = f;
         var bn = form.querySelector('#bookletNo');
         if (bn && f.lastBooklet && document.contains(form)) {
-          draft.expect('bookletNo', nextBooklet(f.lastBooklet));
-          if (!r[1] && !bn.value) bn.value = nextBooklet(f.lastBooklet);      // what was typed or restored wins
+          var next = nextBooklet(f.lastBooklet);
+          draft.expect('bookletNo', next);
+          if (!r[1] && bn.value === suggested && document.activeElement !== bn) bn.value = suggested = next;   // what was typed or restored wins
           document.getElementById('bookletHint').textContent = 'Last used: ' + f.lastBooklet + ' · change if your booklet shows a different number';
         }
-      });
+      };
+      Promise.all([loadFastHints(o.id), restored]).then(function (r) {
+        suggest(r);
+        // Another phone may have used that number since: ask, and correct the suggestion while the form is filled.
+        if (navigator.onLine) return refreshBoot().then(function () { return loadFastHints(o.id); }).then(function (f) { suggest([f, r[1]]); });
+      }).catch(function () {});
     }
 
     form.onsubmit = function (ev) {

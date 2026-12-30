@@ -23,8 +23,8 @@ const JPG = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP/////////////////////////////////
   const token = call('login', { username: 'admin', password: adminPass }).token;
   const oid = g.readAll_('Outlets')[0].Outlet_ID;
   let n = 0;
-  const voucher = (date) => call('submitVoucher', { clientId: 'aaaaaaaa-1111-2222-3333-' + String(++n).padStart(12, '0'), outletId: oid, date, vendor: 'Milk Dairy', category: 'Milk', amount: 100 + n, paymentMode: 'Imprest Cash',
-    description: 'Milk', photos: { voucher: { mime: 'image/jpeg', data: JPG }, bill: { mime: 'image/jpeg', data: JPG } } }, token);
+  const voucher = (date, more) => call('submitVoucher', Object.assign({ clientId: 'aaaaaaaa-1111-2222-3333-' + String(++n).padStart(12, '0'), outletId: oid, date, vendor: 'Milk Dairy', category: 'Milk', amount: 100 + n, paymentMode: 'Imprest Cash',
+    description: 'Milk', photos: { voucher: { mime: 'image/jpeg', data: JPG }, bill: { mime: 'image/jpeg', data: JPG } } }, more), token);
   // Days of this month up to today (on the 1st: only today).
   const days = [0, -1, -2].map(ymd).filter((d) => d.slice(0, 7) === M).sort();
   days.forEach((d) => { voucher(d); voucher(d); });
@@ -81,6 +81,17 @@ const JPG = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP/////////////////////////////////
   await page.goto(APP + '/#/pdfs');
   await page.waitForSelector('.cal-list .item');
   await page.screenshot({ path: shots + '/int-pdfs.png', fullPage: true });
+  // Another phone uses the next booklet numbers: this phone must suggest the one after them.
+  voucher(T, { bookletNo: '0457' });
+  const suggests = (no) => page.waitForFunction((x) => { const e = document.getElementById('bookletNo'); return e && e.value === x; }, no, { timeout: 8000 });
+  await page.goto(APP + '/#/new/bill'); await suggests('0458');
+  voucher(T, { bookletNo: '0458' });
+  await page.goto(APP + '/#/home'); await page.waitForSelector('text=Bill / voucher');
+  await page.evaluate((id) => OM.db.put('kv', { [id]: { lastBooklet: '0457', vendors: {}, at: Date.now() - 60000 } }, 'fast'), oid);
+  await page.goto(APP + '/#/new/bill'); await suggests('0459');
+  await page.fill('#bookletNo', '0777'); await page.waitForTimeout(1500);
+  assert.strictEqual(await page.inputValue('#bookletNo'), '0777', 'a typed number is never replaced');
+  console.log('  ✓ booklet number follows what other phones used');
   assert.deepStrictEqual(errors, []);
   console.log('  ✓ no page errors');
   await browser.close(); srv.close();
