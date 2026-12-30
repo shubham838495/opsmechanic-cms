@@ -1239,7 +1239,7 @@ ok('PDF days: none → made → changed → made; partial with a filter; cancell
   assert.strictEqual(x.s.readAll_('PDF_Log').filter((l) => l.PDF_ID === both.id).length, 2);
   const month = x.good('pdfDays', { outletId: x.usn, month: today.slice(0, 7) });
   assert.deepStrictEqual([month.outletId, month.outletName, month.pdfs[0].id], [x.usn, 'Usha Nagar', both.id]);
-  assert.deepStrictEqual(month.pdfs[month.pdfs.length - 1], { id: p.id, createdAt: month.pdfs[month.pdfs.length - 1].createdAt, by: 'Owner (admin)', from: today, to: today,
+  assert.deepStrictEqual(month.pdfs[month.pdfs.length - 1], { id: p.id, list: p.listSig, createdAt: month.pdfs[month.pdfs.length - 1].createdAt, by: 'Owner (admin)', from: today, to: today,
     filters: { type: 'vouchers', status: 'all', vendor: '', q: '', group: 'date' }, entries: 1, photos: 2, part: 1, name: p.name, canOpen: true });
 });
 

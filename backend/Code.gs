@@ -1168,7 +1168,7 @@ function photosPdf_(d, user) {
 
   // Same list and nothing changed since → hand back the PDF made last time (instant).
   pdfLogReady_();
-  var hit = pdfReuse_(sig);
+  var hit = pdfReuse_(sig, d.noData);
   if (hit) return hit;
 
   // Two taps, or a phone retry, must not make the same PDF twice: the second one waits for the first.
@@ -1182,10 +1182,10 @@ function photosPdf_(d, user) {
   try {
     SpreadsheetApp.flush();
     forget_('PDF_Log');       // read it again: the other run may have just finished
-    hit = pdfReuse_(sig);
+    hit = pdfReuse_(sig, d.noData);
     if (hit) return hit;
     if (Date.now() - started > PDF_WAIT_THEN_MAKE_MS) fail_('VALIDATION', 'The PDF could not be made this time. Try again.');
-    return pdfMake_(job, offset, sig, started, user);
+    return pdfMake_(job, offset, sig, started, user, d.noData);
   } finally {
     cache.remove(key);
   }
@@ -1237,7 +1237,7 @@ function pdfJob_(d, data) {
 }
 
 /** Collects the photos of one part, makes the PDF, saves it in Drive and writes PDF_Log. */
-function pdfMake_(job, offset, sig, started, user) {
+function pdfMake_(job, offset, sig, started, user, noData) {
   var rows = job.rows, n = rows.length;
   // Where this part ends going by the number of photos and entries (an entry is never split) …
   var end = offset, count = 0;
@@ -1296,7 +1296,7 @@ function pdfMake_(job, offset, sig, started, user) {
   });
   SpreadsheetApp.flush();
   log_('INFO', 'photosPdf', user.Username, 'Made ' + file.getName() + ' (' + run.photos + ' photos)', file.getUrl());
-  return pdfResult_(file, pdfId, run, job.listSig, false);
+  return pdfResult_(file, pdfId, run, job.listSig, false, noData);
 }
 
 /** Ends a date-wise part at the start of a day when it can, so a day is not spread over two parts. */
@@ -1325,12 +1325,12 @@ function pdfName_(job, run) {
     (run.offset || run.next !== null ? ' part ' + run.part : '')).replace(/[\\\/:*?"<>|\r\n]+/g, '-') + '.pdf';
 }
 
-/** The app shows the PDF itself, so staff without access to the owner's Drive can open it too. */
-function pdfResult_(file, pdfId, run, listSig, cached) {
+/** The app shows the PDF itself, so staff without access to the owner's Drive can open it too. noData: only made, not shown now. */
+function pdfResult_(file, pdfId, run, listSig, cached, noData) {
   var out = { id: pdfId, url: file.getUrl(), name: file.getName(), photos: run.photos, skipped: run.skipped, failed: run.failed,
               entries: run.entries, cached: !!cached, part: run.part, offset: run.offset, nextOffset: run.next,
               totalEntries: run.total, from: run.from, to: run.to, listSig: listSig };
-  if (file.getSize() <= PDF_INLINE_MAX) out.data = Utilities.base64Encode(file.getBlob().getBytes());
+  if (!noData && file.getSize() <= PDF_INLINE_MAX) out.data = Utilities.base64Encode(file.getBlob().getBytes());
   return out;
 }
 
@@ -1572,7 +1572,7 @@ function pdfFile_(rec) {
 }
 
 /** The PDF already made for exactly this list and part, or null. */
-function pdfReuse_(sig) {
+function pdfReuse_(sig, noData) {
   var recs = readAll_('PDF_Log').filter(function (l) { return String(l.Sig) === sig && String(l.Status_Skipped) !== PDF_SKIP_DELETED; });
   var seen = {};
   for (var i = recs.length - 1; i >= 0; i--) {
@@ -1582,7 +1582,7 @@ function pdfReuse_(sig) {
     // A photo could not be opened then: good enough for a double tap, but later it is worth trying again.
     if (run.failed && Date.now() - new Date(String(rec.Created_At).replace(' ', 'T') + '+05:30').getTime() > 10 * 60 * 1000) continue;
     var file = pdfFile_(rec);
-    if (file) return pdfResult_(file, String(rec.PDF_ID), run, sig.split('.')[0], true);
+    if (file) return pdfResult_(file, String(rec.PDF_ID), run, sig.split('.')[0], true, noData);
   }
   return null;
 }
@@ -1639,7 +1639,7 @@ function pdfDays_(d, user) {
     try { marks = JSON.parse(String(l.Days)); } catch (e) { return; }
     var f = pdfFilters_(l), run = f.run, open = pdfCanOpen_(user, run);
     delete f.run;
-    pdfs.push({ id: String(l.PDF_ID), createdAt: String(l.Created_At), by: String(l.Created_By), from: String(l.From), to: String(l.To),
+    pdfs.push({ id: String(l.PDF_ID), list: String(l.Sig).split('.')[0], createdAt: String(l.Created_At).replace(' ', 'T') + '+05:30', by: String(l.Created_By), from: String(l.From), to: String(l.To),
       filters: f, entries: Number(l.Entries) || 0, photos: Number(l.Photos) || 0, part: Number(l.Part) || 1, name: String(l.File_Name), canOpen: open });
     if (String(l.Status_Skipped)) return;
     var key = String(l.Sig).split('.')[0];
