@@ -8,9 +8,16 @@ const fs = require('fs');
 const vm = require('vm');
 
 let sheetSeq = 0;
+let ScriptDate = Date;   // the Date class inside the script, so its "instanceof Date" works
+// Like Sheets: "1/2" typed into a cell that is not plain text becomes a date.
+function parsed(v, format) {
+  const m = format !== '@' && typeof v === 'string' && /^(\d{1,2})\/(\d{1,2})$/.exec(v);
+  return m ? new ScriptDate(Date.UTC(2026, m[1] - 1, +m[2])) : v;
+}
 function makeSheet(name) {
   const rows = [];
   const id = ++sheetSeq;
+  let gridRows = 1000, gridCols = 26;
   const sh = {
     name, rows,
     getName: () => name,
@@ -23,12 +30,19 @@ function makeSheet(name) {
     setColumnWidths() { return sh; },
     getLastRow: () => rows.length,
     getLastColumn: () => rows.reduce((m, r) => Math.max(m, r.length), 0),
-    getMaxRows: () => 1000,
+    getMaxRows: () => Math.max(gridRows, rows.length),
+    getMaxColumns: () => gridCols,
+    insertRowsAfter(r, n) { gridRows = Math.max(gridRows, rows.length) + n; return sh; },
+    insertColumnsAfter(c, n) { gridCols += n; return sh; },
     setFrozenRows() {},
-    appendRow(vals) { rows.push(vals.map((v) => v)); return sh; },
+    appendRow(vals) { const r = rows.length + 1; rows.push(vals.map((v, j) => parsed(v, sh.formats[r + ',' + (j + 1)]))); return sh; },
     deleteRow(r) { rows.splice(r - 1, 1); },
+    deleteRows(r, n) { rows.splice(r - 1, n); },
     getRange(r, c, nr, nc) {
-      nr = nr || 1; nc = nc || 1;
+      nr = nr === undefined ? 1 : nr; nc = nc === undefined ? 1 : nc;
+      if (r < 1 || c < 1 || nr < 1 || nc < 1 || r + nr - 1 > sh.getMaxRows() || c + nc - 1 > gridCols) {
+        throw new Error('The coordinates of the range are outside the dimensions of the sheet.');
+      }
       const rng = {
         getValues() {
           const out = [];
@@ -45,7 +59,8 @@ function makeSheet(name) {
             while (rows.length < r + i) rows.push([]);
             for (let j = 0; j < nc; j++) {
               const v = vals[i][j];
-              rows[r - 1 + i][c - 1 + j] = typeof v === 'number' && sh.formats[(r + i) + ',' + (c + j)] === '@' ? String(v) : v;
+              rows[r - 1 + i][c - 1 + j] = typeof v === 'number' && sh.formats[(r + i) + ',' + (c + j)] === '@' ? String(v)
+                : parsed(v, sh.formats[(r + i) + ',' + (c + j)]);
             }
           }
           return rng;
@@ -56,7 +71,12 @@ function makeSheet(name) {
         setBackground() { return rng; },
         setWrap() { return rng; },
         setNumberFormat(f) {
-          for (let i = 0; i < nr; i++) for (let j = 0; j < nc; j++) sh.formats[(r + i) + ',' + (c + j)] = f;
+          for (let i = 0; i < nr; i++) for (let j = 0; j < nc; j++) {
+            sh.formats[(r + i) + ',' + (c + j)] = f;
+            // A real date shown as plain text comes back as its serial number.
+            const row = rows[r - 1 + i];
+            if (f === '@' && row && Object.prototype.toString.call(row[c - 1 + j]) === '[object Date]') row[c - 1 + j] = Math.floor(row[c - 1 + j] / 86400000) + 25569;
+          }
           return rng;
         }
       };
@@ -121,12 +141,14 @@ function createContext(opts) {
     __log: [],
     PropertiesService: { getScriptProperties: () => ({
       getProperty: (k) => (k in props ? props[k] : null),
-      setProperty: (k, v) => { props[k] = String(v); }
+      setProperty: (k, v) => { props[k] = String(v); },
+      getKeys: () => Object.keys(props),
+      deleteProperty: (k) => { delete props[k]; }
     }) },
     CacheService: { getScriptCache: () => ({
       get: (k) => (k in cache ? cache[k] : null), put: (k, v) => { cache[k] = v; }, remove: (k) => { delete cache[k]; }
     }) },
-    LockService: { getScriptLock: () => ({ waitLock() {}, releaseLock() {} }) },
+    LockService: { getScriptLock: () => ({ waitLock() {}, tryLock: () => true, releaseLock() {} }) },
     SpreadsheetApp: {
       create: () => { const id = Object.keys(books).length ? 'BOOK' + Object.keys(books).length : 'DB123'; books[id] = makeSpreadsheet(id); return books[id]; },
       openById: (id) => { if (!books[id]) throw new Error('No spreadsheet ' + id); return books[id]; },
@@ -183,6 +205,7 @@ function createContext(opts) {
     }
   };
   vm.createContext(ctx);
+  ctx.__Date = ScriptDate = vm.runInContext('Date', ctx);
   let code = fs.readFileSync(opts.codePath, 'utf8');
   if (opts.seed) code = code.replace('var FIRST_RUN_OUTLETS = [];', 'var FIRST_RUN_OUTLETS = ' + JSON.stringify(opts.seed) + ';');
   vm.runInContext(code, ctx, { filename: 'Code.gs' });

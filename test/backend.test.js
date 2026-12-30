@@ -691,4 +691,339 @@ ok('payment and imprest-received modes: only known ones, kept in their usual spe
   assert.strictEqual(g.readAll_('Due_Bills').find((x) => x.Bill_ID === b.data.id).Pay_Mode, 'Cheque');
 });
 
+// ───────────── reliability release ─────────────
+
+const PIC = { voucher: { data: tinyJpeg, mime: 'image/jpeg' } };
+const call = (action, data, token) => g.post({ action, token: token || A(), data });
+const newOutlet = (name, code, extra) => call('saveOutlet', Object.assign({ name, code, area: 'Indore', openingImprest: 10000 }, extra || {}))
+  .data.outlets.find((x) => x.code === code);
+const sheetOf = (name) => g.__state.getSS().getSheetByName(name);
+/** Runs fn and returns how often the script fetched cells of this sheet. */
+function readsOf(name, fn) {
+  const sh = sheetOf(name), real = sh.getRange;
+  let n = 0;
+  sh.getRange = (...a) => { const r = real(...a), gv = r.getValues; r.getValues = () => { n++; return gv(); }; return r; };
+  try { fn(); } finally { sh.getRange = real; }
+  return n;
+}
+/** Runs fn with one function of an object replaced. */
+function withStub(obj, key, stub, fn) {
+  const real = obj[key];
+  obj[key] = stub(real);
+  try { return fn(); } finally { obj[key] = real; }
+}
+
+ok('schema: a missing column and a missing sheet are added by the first request, data untouched', () => {
+  const outlets = sheetOf('Outlets'), ss = g.__state.getSS();
+  const col = outlets.rows[0].indexOf('Imprest_Amount');
+  assert.strictEqual(col, outlets.rows[0].length - 1);
+  outlets.rows.forEach((r) => { r.length = Math.min(r.length, col); });
+  ss.deleteSheet(sheetOf('Imprest_Reimbursements'));
+  // A real date in a text column (typed by hand in the sheet) must still read as that date afterwards.
+  const bills = sheetOf('Due_Bills'), paid = bills.rows[0].indexOf('Paid_On');
+  const bill = bills.rows.find((r, i) => i && r[paid]);
+  const was = bill[paid];
+  bill[paid] = new g.__Date(was + 'T00:00:00Z');
+  g.__state.props.SCHEMA_SIG = 'old version';
+  assert(call('bootstrap').ok);
+  assert.strictEqual(outlets.rows[0][col], 'Imprest_Amount');
+  assert(sheetOf('Imprest_Reimbursements'), 'sheet made');
+  assert.strictEqual(g.readAll_('Due_Bills').find((b) => b.Bill_ID === bill[0]).Paid_On, was);
+  assert.notStrictEqual(g.__state.props.SCHEMA_SIG, 'old version');
+  // Nothing more to do: the next request does not touch the header rows for it.
+  withStub(g, 'ensureSheet_', () => () => { throw new Error('should not run'); }, () => assert(call('bootstrap').ok));
+  assert(!g.readAll_('Logs').some((l) => l.Level === 'ERROR' && l.Action === 'schema'));
+});
+
+ok('schema: a failed update is logged, does not break the request, and is tried again later', () => {
+  g.__state.props.SCHEMA_SIG = 'old version';
+  let tries = 0;
+  withStub(g, 'ensureSheet_', () => () => { tries++; throw new Error('Sheets is busy'); }, () => {
+    assert(call('bootstrap').ok);
+    assert(call('bootstrap').ok);
+  });
+  assert.strictEqual(tries, 1, 'not on every request');
+  assert.strictEqual(g.__state.props.SCHEMA_SIG, 'old version', 'not marked as done');
+  assert(g.readAll_('Logs').some((l) => l.Level === 'ERROR' && l.Action === 'schema' && /Sheets is busy/.test(l.Message)));
+  g.CacheService.getScriptCache().remove('schema_failed');
+  assert(call('bootstrap').ok);
+  assert.notStrictEqual(g.__state.props.SCHEMA_SIG, 'old version');
+});
+
+ok('each sheet is read once per request; nothing is remembered between requests or across the lock', () => {
+  const o = newOutlet('Memo Test', 'MEM');
+  assert.strictEqual(readsOf('Users', () => call('bootstrap')), 2, 'header + rows');
+  assert.strictEqual(readsOf('Vouchers', () => call('dashboard', { outletId: o.id })), 2);
+  g.appendObj_('Lists', { Type: 'VENDOR', Value: 'Typed In Sheet', Outlet_ID: o.id, Active: 'TRUE' });
+  assert(call('bootstrap').data.lists.VENDOR.some((l) => l.value === 'Typed In Sheet'));
+  // Rows handed out are copies.
+  g.resetMemo_(true);
+  try {
+    g.readAll_('Outlets')[0].Outlet_Name = 'Changed';
+    assert.notStrictEqual(g.readAll_('Outlets')[0].Outlet_Name, 'Changed');
+    // Another phone's row, added after this request's first read, is seen once the lock is taken.
+    const before = g.readAll_('Lists').length;
+    sheetOf('Lists').rows.push(['VENDOR', 'Other Phone', o.id, 'TRUE']);
+    assert.strictEqual(g.readAll_('Lists').length, before);
+    g.unlock_(g.lock_());
+    assert.strictEqual(g.readAll_('Lists').length, before + 1);
+  } finally { g.resetMemo_(false); }
+});
+
+ok('changing one field never rewrites the others (two people on the same row)', () => {
+  const u = g.readAll_('Users').find((x) => x.Username === 'usha2');
+  const sh = sheetOf('Users'), mail = sh.rows[0].indexOf('Email');
+  // The admin's change lands between this request's read of the row and its write.
+  withStub(sh, 'getRange', (real) => (r, c, nr, nc) => {
+    const rng = real(r, c, nr, nc), set = rng.setValues;
+    rng.setValues = (v) => { if (r === u._row) sh.rows[r - 1][mail] = 'new@example.com'; return set(v); };
+    return rng;
+  }, () => g.updateRow_('Users', u._row, { Last_Login: '2026-01-01 10:00:00' }));
+  const now = g.readAll_('Users').find((x) => x.Username === 'usha2');
+  assert.deepStrictEqual([now.Email, now.Last_Login], ['new@example.com', '2026-01-01 10:00:00']);
+});
+
+ok('a password change follows the user when their row has moved', () => {
+  assert(call('saveUser', { name: 'Gone', username: 'gone1', password: 'pass1', role: 'STAFF', outletIds: [usn()] }).ok);
+  assert(call('saveUser', { name: 'Stays', username: 'stays1', password: 'pass1', role: 'STAFF', outletIds: [usn()] }).ok);
+  assert(call('saveUser', { name: 'Last', username: 'last1', password: 'pass1', role: 'STAFF', outletIds: [usn()] }).ok);
+  const tok = g.post({ action: 'login', data: { username: 'stays1', password: 'pass1' } }).data.token;
+  // "gone1" is deleted while this request is hashing the new password.
+  withStub(g, 'checkPasswordRules_', (real) => (p) => { real(p); sheetOf('Users').rows.splice(g.readAll_('Users').find((x) => x.Username === 'gone1')._row - 1, 1); },
+    () => assert(call('changePassword', { oldPassword: 'pass1', newPassword: 'pass2' }, tok).ok));
+  assert(g.post({ action: 'login', data: { username: 'stays1', password: 'pass2' } }).ok);
+  assert(g.post({ action: 'login', data: { username: 'last1', password: 'pass1' } }).ok, 'the next user keeps their own password');
+});
+
+ok('dashboard: same numbers as the Imprest screen, own outlet only', () => {
+  const o = newOutlet('Dash Test', 'DSH', { openingImprest: 5000, openingBankingDue: 100 });
+  const month = today.slice(0, 7), prev = g.prevMonth_(month);
+  const v = (cid, date, amount, mode) => { const r = call('submitVoucher', { clientId: cid, outletId: o.id, date, vendor: 'Dairy', amount, paymentMode: mode, photos: PIC }); assert(r.ok, JSON.stringify(r)); return r.data.id; };
+  v('dashdash-1', today, 100.1, 'Imprest Cash'); v('dashdash-2', today, 200.2, 'UPI'); v('dashdash-3', prev + '-10', 700, 'Imprest Cash');
+  const x = v('dashdash-4', today, 999, 'Imprest Cash');
+  assert(call('cancelRecord', { kind: 'voucher', id: x, reason: 'twice' }).ok);
+  const b1 = call('submitDueBill', { clientId: 'dashdue-1', outletId: o.id, date: today, vendor: 'Gas', amount: 300 }).data.id;
+  call('submitDueBill', { clientId: 'dashdue-2', outletId: o.id, date: prev + '-05', vendor: 'Gas', amount: 50, photos: { bill: PIC.voucher } });
+  assert(call('markDuePaid', { billId: b1, payMode: 'Imprest Cash' }).ok);
+  call('submitDailyCash', { clientId: 'dashcash-1', outletId: o.id, date: today, cashAdded: 1000, deposit: 400 });
+  // A row without its photo, as in entries typed straight into the sheet.
+  g.appendObj_('Vouchers', { Voucher_ID: 'VCH-DSH-X', Client_ID: 'nophoto-1', Outlet_ID: o.id, Date: today, Vendor_Name: 'Ice', Amount_INR: 10, Payment_Mode: 'UPI' });
+  const D = call('dashboard', { outletId: o.id });
+  assert(D.ok, JSON.stringify(D));
+  const L = call('imprest', { outletId: o.id, month }).data, d = D.data;
+  assert.deepStrictEqual(d.imprest, { amount: L.imprestAmount, balance: L.closing, toReimburse: L.toReimburse });
+  assert.strictEqual(L.closing, 3899.9);
+  assert.deepStrictEqual(d.banking, { due: L.banking.closing });
+  assert.strictEqual(d.month.vouchersAmt, g.round2_(L.lines.filter((l) => l.src === 'voucher').reduce((s, l) => s + l.amount, 0)));
+  assert.deepStrictEqual(d.month, { label: L.monthLabel, vouchers: 3, vouchersAmt: 310.3, dueBills: 1, dueAmt: 300 });
+  assert.deepStrictEqual(d.today, { vouchers: 3, vouchersAmt: 310.3, dueBills: 1, dueAmt: 300, dailyCash: true });
+  assert.deepStrictEqual(d.yesterday, { dailyCash: false });
+  assert.deepStrictEqual(d.due, { count: 1, amount: 50, oldest: prev + '-05' });
+  assert.strictEqual(d.missingPhotos, 2, 'voucher without photo + bill without photo');
+  assert.strictEqual(d.week.length, 7);
+  assert.deepStrictEqual(d.week[6], { date: today, amount: 310.3 });
+  assert.strictEqual(d.week[5].date, yesterday);
+  const st = g.post({ action: 'login', data: { username: 'usha2', password: 'pass1' } }).data.token;
+  assert.strictEqual(call('dashboard', { outletId: o.id }, st).code, 'FORBIDDEN');
+  assert(call('dashboard', { outletId: usn() }, st).ok);
+  // Sales-cash cafe: no imprest block. A cafe with no entries at all: zeros, not an error.
+  const c = newOutlet('Dash Cash', 'DSC', { openingImprest: 0, expenseFrom: 'SALES_CASH' });
+  const e = call('dashboard', { outletId: c.id }).data;
+  assert.strictEqual(e.imprest, null); assert.strictEqual(e.banking, null);
+  assert.deepStrictEqual([e.month.vouchers, e.due.count, e.due.oldest, e.missingPhotos], [0, 0, '', 0]);
+});
+
+ok('dashboard: PDF status from pdfDays_, null when that is missing or fails', () => {
+  const o = newOutlet('Pdf Status', 'PDS');
+  const get = (stub) => withStub(g, 'pdfDays_', () => stub, () => call('dashboard', { outletId: o.id }).data.pdf);
+  assert.strictEqual(get(undefined), null);
+  assert.strictEqual(get(() => { throw new Error('no log sheet'); }), null);
+  assert.deepStrictEqual(get((d) => { assert.strictEqual(d.outletId, o.id); return {
+    days: [{ date: '2020-01-01', state: 'made' }, { date: '2020-01-02', state: 'none' }, { date: '2020-01-03', state: 'changed' }, { date: today, state: 'none' }],
+    pdfs: [{ createdAt: '2026-01-02 10:00:00' }, { createdAt: '2026-01-05 09:00:00' }] }; }), { pendingDays: 2, lastMade: '2026-01-05 09:00:00' });
+});
+
+ok('clientError: phone crashes go to Logs, trimmed and limited, no email', () => {
+  const st = g.post({ action: 'login', data: { username: 'usha2', password: 'pass1' } }).data.token;
+  const mails = g.__state.mails.length;
+  const r = call('clientError', { items: [{ at: '2026-12-30T10:00:00Z', kind: 'crash', message: 'm'.repeat(5000), stack: 's'.repeat(9000), route: '#/new/bill', version: '9', ua: 'Android', mem: { used: 5 } }, null, 'x'] }, st);
+  assert.deepStrictEqual(r.data, { saved: 1 });
+  const row = g.readAll_('Logs').filter((l) => l.Level === 'CLIENT').pop();
+  assert.strictEqual(row.User, 'usha2'); assert.strictEqual(row.Action, 'crash');
+  assert(row.Message.length === 300 && row.Details.length <= 2000 && /#\/new\/bill/.test(row.Details) && /"used":5/.test(row.Details));
+  const many = { items: Array.from({ length: 50 }, (_, i) => ({ kind: 'error', message: 'e' + i })) };
+  assert.strictEqual(call('clientError', many, st).data.saved, 20);
+  assert.strictEqual(call('clientError', many, st).data.saved, 20);
+  assert.strictEqual(call('clientError', many, st).data.saved, 19, '60 an hour');
+  assert.strictEqual(call('clientError', many, st).data.saved, 0);
+  assert.strictEqual(call('clientError', {}, st).data.saved, 0);
+  assert.strictEqual(g.post({ action: 'clientError', data: many }).code, 'AUTH');
+  assert.strictEqual(g.__state.mails.length, mails);
+});
+
+ok('login: "Scheme 140" finds scheme140; an exact name with a space wins; spaces give no extra guesses', () => {
+  assert(call('saveUser', { name: 'Scheme 140', username: 'scheme140', password: 'pass1', role: 'STAFF', outletIds: [usn()] }).ok);
+  const login = (username, password) => g.post({ action: 'login', data: { username, password } });
+  ['scheme140', 'Scheme 140', ' SCHEME  140 '].forEach((n) => assert(login(n, 'pass1').ok, n));
+  g.createUser_({ Name: 'Old', Username: 'old name', Role: 'STAFF', Outlet_IDs: usn(), password: 'pass3' });
+  g.createUser_({ Name: 'Other', Username: 'oldname', Role: 'STAFF', Outlet_IDs: usn(), password: 'pass4' });
+  assert.strictEqual(login('Old Name', 'pass3').data.bootstrap.user.username, 'old name');
+  assert.strictEqual(login('oldname', 'pass4').data.bootstrap.user.username, 'oldname');
+  const logs = g.readAll_('Logs').length;
+  assert.strictEqual(login('scheme 140', 'bad').code, 'VALIDATION');
+  const added = g.readAll_('Logs').slice(logs);
+  assert.strictEqual(added.length, 1, 'one failure, one log row');
+  assert.strictEqual(added[0].User, 'scheme 140');
+  ['scheme140', 's cheme140', 'sc heme140', 'sch eme140'].forEach((n) => login(n, 'bad'));
+  assert.strictEqual(login('scheme140', 'pass1').code, 'LOCKED');
+  // The admin setting a new password lifts the lock.
+  const u = g.readAll_('Users').find((x) => x.Username === 'scheme140');
+  assert(call('saveUser', { id: u.User_ID, name: 'Scheme 140', username: 'scheme140', password: 'pass9', role: 'STAFF', outletIds: [usn()] }).ok);
+  assert(login('scheme140', 'pass9').ok);
+});
+
+ok('junk requests are refused, not reported as server errors', () => {
+  const mails = g.__state.mails.length;
+  assert.strictEqual(g.post(null).code, 'BAD_REQUEST');
+  assert.strictEqual(g.post({ action: 'constructor', token: A() }).code, 'BAD_REQUEST');
+  withStub(g.Utilities, 'base64DecodeWebSafe', () => () => { throw new Error('Could not decode string.'); },
+    () => assert.strictEqual(g.post({ action: 'bootstrap', token: '%%.%%' }).code, 'AUTH'));
+  // Real CacheService refuses keys over 250 characters.
+  const cache = g.CacheService.getScriptCache();
+  withStub(g.CacheService, 'getScriptCache', () => () => Object.assign({}, cache, { put: (k, v) => { if (k.length > 250) throw new Error('Argument too large: key'); cache.put(k, v); } }),
+    () => assert.strictEqual(g.post({ action: 'login', data: { username: 'x'.repeat(400), password: 'y' } }).code, 'VALIDATION'));
+  assert.strictEqual(g.__state.mails.length, mails, 'owner not mailed');
+});
+
+ok('report email: names are escaped', () => {
+  const o = newOutlet('A & B <Cafe>', 'ESC');
+  assert(call('submitVoucher', { clientId: 'escesc-01', outletId: o.id, date: yesterday, vendor: '<img src=x onerror=1>', amount: 5, photos: PIC }).ok);
+  g.sendReportTo_({ Email: 'a@example.com', Name: 'Tom <b>', Role: 'ADMIN' }, 'DAILY');
+  const html = g.__state.mails[g.__state.mails.length - 1].htmlBody;
+  assert(html.includes('A &amp; B &lt;Cafe&gt;') && html.includes('&lt;img src=x') && html.includes('Tom &lt;b&gt;'));
+  assert(!html.includes('<img') && !html.includes('<Cafe>') && !html.includes('Tom <b>'));
+});
+
+ok('booklet number used: says what to do, and when it looks like the same voucher', () => {
+  const o = newOutlet('Book Msg', 'BKM');
+  const v = (cid, extra) => call('submitVoucher', Object.assign({ clientId: cid, outletId: o.id, date: today, vendor: 'Dairy', amount: 60, bookletNo: '0457', photos: PIC }, extra));
+  const id = v('bkmbkm-01').data.id;
+  const same = v('bkmbkm-02', { vendor: 'DAIRY', amount: '60.00' });
+  assert.strictEqual(same.code, 'VALIDATION');
+  assert(same.error.startsWith('Booklet voucher no. 0457 is already used on ' + id), same.error);
+  assert(/looks already saved/.test(same.error) && /History/.test(same.error), same.error);
+  const other = v('bkmbkm-03', { amount: 75 });
+  assert(other.error.startsWith('Booklet voucher no. 0457 is already used on ' + id), other.error);
+  assert(/right number/.test(other.error) && !/looks already saved/.test(other.error), other.error);
+});
+
+ok('entry not saved → its photos are removed; saved after all → they are kept', () => {
+  const o = newOutlet('Orphan Test', 'ORP');
+  const send = (cid) => call('submitVoucher', { clientId: cid, outletId: o.id, date: today, vendor: 'Dairy', amount: 60, photos: PIC });
+  const lastFile = () => g.__state.files[g.__state.files.length - 1];
+  withStub(g.LockService, 'getScriptLock', () => () => ({ tryLock: () => false, waitLock() { throw new Error('Lock timeout'); }, releaseLock() {} }),
+    () => assert.strictEqual(send('orporp-01').code, 'SERVER'));
+  assert(lastFile().trashed, 'lock not free');
+  withStub(g, 'nextId_', () => () => { throw new Error('Properties are busy'); }, () => assert.strictEqual(send('orporp-02').code, 'SERVER'));
+  assert(lastFile().trashed, 'no number');
+  // Sheets reports an error although the row went in: the retry finds it, with its photo.
+  withStub(g, 'appendObj_', (real) => (name, obj) => { real(name, obj); if (name === 'Vouchers') throw new Error('Service timed out'); },
+    () => assert.strictEqual(send('orporp-03').code, 'SERVER'));
+  assert(!lastFile().trashed, 'photo of a saved row stays');
+  assert(send('orporp-03').data.duplicate);
+  // The vendor list failing does not fail the entry.
+  withStub(g, 'rememberVendor_', () => () => { throw new Error('x'); }, () => assert(send('orporp-04').ok));
+});
+
+ok('photo added later: refused if the entry was cancelled meanwhile, no stray file', () => {
+  const o = newOutlet('Late Cancel', 'LCN');
+  const id = call('submitDueBill', { clientId: 'lcnlcn-01', outletId: o.id, date: today, vendor: 'Gas', amount: 60 }).data.id;
+  const n = g.__state.files.length;
+  const r = withStub(g, 'savePhoto_', (real) => (...a) => { const f = real(...a); assert(call('cancelRecord', { kind: 'dueBill', id, reason: 'twice' }).ok); return f; },
+    () => call('attachPhoto', { recordType: 'dueBill', recordId: id, kind: 'bill', photos: { bill: PIC.voucher } }));
+  assert.strictEqual(r.code, 'VALIDATION', JSON.stringify(r));
+  assert(g.__state.files.length === n + 1 && g.__state.files[n].trashed);
+});
+
+ok('entry numbers stay unique after 999 in a month', () => {
+  g.__state.props['seq_VCH_ZZZ_202612'] = '998';
+  const ids = [1, 2, 3].map(() => g.nextId_('VCH', 'ZZZ', '2026-12-05'));
+  assert.deepStrictEqual(ids, ['VCH-ZZZ-202612-999', 'VCH-ZZZ-202612-1000', 'VCH-ZZZ-202612-1001']);
+});
+
+ok('uploads: broken data refused, type taken from the file itself; impossible dates and blank vendors refused', () => {
+  const o = newOutlet('Check Test', 'CHK');
+  let n = 0;
+  const send = (extra) => call('submitVoucher', Object.assign({ clientId: 'chkchk-' + (++n) + '0', outletId: o.id, date: today, vendor: 'Dairy', amount: 60, photos: PIC }, extra));
+  const photo = (data, mime) => ({ photos: { voucher: { data, mime: mime || 'image/jpeg' } } });
+  assert.strictEqual(send(photo(Buffer.from('<html>not a photo').toString('base64'))).code, 'VALIDATION');
+  assert.strictEqual(send(photo({ a: 1 })).code, 'VALIDATION');
+  withStub(g.Utilities, 'base64Decode', () => () => { throw new Error('Could not decode string.'); }, () => assert.strictEqual(send({}).code, 'VALIDATION'));
+  assert(send(photo(Buffer.from([0x89, 0x50, 0x4e, 0x47, 13, 10]).toString('base64'))).ok);
+  assert(/\.png$/.test(g.__state.files[g.__state.files.length - 1].name), 'a PNG sent as JPEG is stored as PNG');
+  assert(send(photo(Buffer.from('RIFF1234WEBPVP8 ').toString('base64'), 'image/webp')).ok);
+  assert.strictEqual(send({ date: '2026-02-31' }).code, 'VALIDATION');
+  assert.strictEqual(send({ date: '2026-00-10' }).code, 'VALIDATION');
+  assert.strictEqual(send({ vendor: '   ' }).code, 'VALIDATION');
+  const low = send({ paymentMode: 'imprest cash' }).data.record;
+  assert.strictEqual(low.Payment_Mode, 'Imprest Cash', 'other spelling still leaves the imprest');
+});
+
+ok('a note like "1/2" stays a note, not a date', () => {
+  const o = newOutlet('Note Test', 'NOT');
+  const id = call('submitVoucher', { clientId: 'notnot-01', outletId: o.id, date: today, vendor: '7/11', description: '1/2', amount: 60, photos: PIC }).data.id;
+  const row = g.readAll_('Vouchers').find((v) => v.Voucher_ID === id);
+  assert.deepStrictEqual([row.Vendor_Name, row.Description], ['7/11', '1/2']);
+});
+
+ok('register with more than 26 columns (many vendors as expense heads) is built', () => {
+  const o = newOutlet('Wide Test', 'WID');
+  for (let i = 0; i < 30; i++) g.appendObj_('Vouchers', { Voucher_ID: 'VCH-WID-' + i, Client_ID: 'widewide-' + i, Outlet_ID: o.id, Date: today, Vendor_Name: 'Vendor ' + i, Amount_INR: 10, Payment_Mode: 'Imprest Cash' });
+  const r = call('buildImprestSheet', { outletId: o.id, month: today.slice(0, 7) });
+  assert(r.ok, JSON.stringify(r));
+});
+
+ok('daily job: emails go first, one bad outlet or lack of time does not stop the rest', () => {
+  const o = g.readAll_('Outlets').find((x) => x.Outlet_Code === 'WID');
+  const col = sheetOf('Outlets').rows[0].indexOf('Imprest_Amount');
+  sheetOf('Outlets').rows[o._row - 1][col] = 'not json';
+  const order = [];
+  withStub(g, 'sendReportTo_', () => () => { order.push('mail'); }, () =>
+    withStub(g, 'writeImprestSheet_', (real) => (...a) => { order.push(a[1].outletCode); return real(...a); }, () => {
+      const u = g.readAll_('Users').find((x) => x.Username === 'admin');
+      g.updateRow_('Users', u._row, { Last_Report_Sent: '' });
+      g.sendScheduledReports();
+    }));
+  assert.strictEqual(order[0], 'mail', order.join());
+  assert(order.includes('DSH') && order.includes('NOT') && !order.includes('WID'), order.join());
+  assert(g.readAll_('Logs').some((l) => l.Level === 'ERROR' && /not refreshed: .*WID/.test(l.Message)));
+  sheetOf('Outlets').rows[o._row - 1][col] = '';
+  assert.throws(() => g.refreshImprestSheets(Date.now() - 1), /not enough time/);
+});
+
+ok('daily job trims old logs, keeps corrections and cancellations; forgets old PDF keys, never the counters', () => {
+  const logs = sheetOf('Logs');
+  const audit = g.readAll_('Logs').filter((l) => /^(EDIT|CANCEL)$/.test(l.Level)).length;
+  assert(audit > 5);
+  const fill = [];
+  for (let i = 0; i < 21000; i++) fill.push(['2026-01-01 00:00:00', i % 5000 === 0 ? 'EDIT' : 'INFO', 'old', '', 'row ' + i, '']);
+  logs.rows.splice(1, 0, ...fill);
+  for (let i = 0; i < 500; i++) g.__state.props['pdf_x' + i] = 'F' + i;
+  const seqs = Object.keys(g.__state.props).filter((k) => /^seq_/.test(k)).length;
+  g.sendScheduledReports();
+  const after = g.readAll_('Logs');
+  assert(after.length > 14900 && after.length < 15100, String(after.length));
+  assert.strictEqual(after.filter((l) => /^(EDIT|CANCEL)$/.test(l.Level)).length, audit + 5);
+  assert(!after.some((l) => l.Message === 'row 1') && after.some((l) => l.Message === 'row 20999'), 'the oldest went');
+  assert(!Object.keys(g.__state.props).some((k) => /^pdf_x/.test(k)));
+  assert.strictEqual(Object.keys(g.__state.props).filter((k) => /^seq_/.test(k)).length, seqs);
+  assert.strictEqual(g.trimLogs_(), 0, 'nothing to do the next day');
+});
+
+ok('settings: a wrong alert email is refused, two addresses are fine', () => {
+  assert.strictEqual(call('saveSettings', { Notification_Email: 'owner@' }).code, 'VALIDATION');
+  const r = call('saveSettings', { Notification_Email: 'a@example.com, b@example.com', Company_Name: 'NBC' });
+  assert.strictEqual(r.data.Company_Name, 'NBC'); assert.strictEqual(r.data.Notification_Email, 'a@example.com, b@example.com');
+});
+
 console.log('\n' + pass + ' backend checks passed');
