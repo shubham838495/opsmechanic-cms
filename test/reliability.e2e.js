@@ -43,8 +43,9 @@ function build(name, change) {
       const body = b ? JSON.parse(b) : {};
       const head = { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' };
       calls.push({ action: body.action, clientId: body.data && body.data.clientId, username: body.data && body.data.username });
-      if (body.action === 'clientError' && knowsClientError) {
-        reports.push(...body.data.items); res.writeHead(200, head); return res.end('{"ok":true,"data":{}}');
+      if (body.action === 'clientError') {
+        if (!knowsClientError) { res.writeHead(200, head); return res.end('{"ok":false,"code":"BAD_REQUEST","error":"Unknown action: clientError"}'); }
+        reports.push(...body.data.items);
       }
       const f = fault(body);
       if (f === 'reset') return req.socket.destroy();
@@ -177,7 +178,8 @@ function build(name, change) {
     const all = await OM.db.all('outbox');
     const it = Object.assign({}, all[0], { clientId: OM.uuid(), status: 'error', serverId: '', attempts: 1, lastError: 'x', payload: Object.assign({}, all[0].payload, { vendor: 'Forced' }) });
     it.payload.clientId = it.clientId;
-    it.photos = { voucher: { blob: new Blob(['x'.repeat(50)], { type: 'image/jpeg' }), mime: 'image/jpeg' } };
+    const c = document.createElement('canvas'); c.width = c.height = 20;
+    it.photos = { voucher: { blob: await new Promise((r) => c.toBlob(r, 'image/jpeg')), mime: 'image/jpeg' } };
     await OM.db.put('outbox', it);
     await Promise.all([first, OM.sync.run(true)]);
     return (await OM.db.get('outbox', it.clientId)).status;
@@ -232,6 +234,7 @@ function build(name, change) {
   await page.waitForSelector('#fx_bookletNo');
   assert.strictEqual(await page.inputValue('#fx_bookletNo'), '0457');
   await page.screenshot({ path: shots + '/r4-fix-booklet.png' });
+  assert(!/Look in History first/.test(await page.textContent('.sheet')));
   await page.fill('#fx_bookletNo', '0458'); await page.fill('#fx_amount', '950');
   await page.click('.sheet button[type=submit]');
   await until(() => rows('Vouchers').some((r) => r.Booklet_No === '0458'), 'fixed voucher saved');
@@ -262,6 +265,18 @@ function build(name, change) {
   await until(() => rows('Vouchers').some((r) => r.Client_ID === lost && r.Voucher_Photo_URL), 'entry with new photo saved');
   await until(async () => (await outbox(page)).every((i) => i.status === 'done'), 'nothing left');
   console.log('  ✓ Fix: duplicate booklet, daily cash on a taken day, lost photo → saved under the same entry');
+
+  // The same voucher typed twice: do not lead staff to save it again without a number.
+  const twin = await queue(page, 'voucher', { vendor: 'Gas', amount: '950', bookletNo: '0458' });
+  await page.evaluate(() => OM.ui.kickSync(true));
+  await page.waitForSelector('[data-fix="' + twin + '"]');
+  await page.click('[data-fix="' + twin + '"]');
+  await page.waitForSelector('.sheet:has-text("Look in History first")');
+  await page.click('.sheet [data-x]');
+  page.once('dialog', (d) => d.accept());
+  await page.click('[data-del="' + twin + '"]');
+  await until(async () => (await outbox(page)).every((i) => i.status === 'done'), 'copy deleted');
+  console.log('  ✓ same voucher sent twice: Fix says to check History, Delete removes the copy after a confirm');
 
   // ── session ends while a form is open ──
   await page.evaluate(() => { location.hash = '#/new/bill'; });
@@ -311,6 +326,8 @@ function build(name, change) {
   await until(() => page.evaluate(() => OM.db.get('kv', 'clientErrors').then((l) => (l || []).length === 0)), 'reports cleared');
   assert(reports.every((r) => Object.keys(r).sort().join() === 'at,kind,mem,message,route,stack,ua,version'));
   assert(!/SECRET/.test(JSON.stringify(reports)));
+  const logged = rows('Logs').filter((r) => r.Level === 'CLIENT');
+  assert.strictEqual(logged.length, 2); assert(logged.some((r) => /view broke/.test(r.Message)));      // real backend action
   assert(reports.some((r) => /×2/.test(r.message)));
   assert.strictEqual(await page.evaluate(async () => { for (let i = 0; i < 25; i++) await OM.ui.report('t', new Error('n' + i)); const n = (await OM.db.get('kv', 'clientErrors')).length; await OM.db.put('kv', [], 'clientErrors'); return n; }), 20);
   console.log('  ✓ crash card instead of a blank screen; faults queued, sent once, cleared');
@@ -318,11 +335,20 @@ function build(name, change) {
   // ── browser killed during the camera ──
   reports.length = 0;
   const outletId = await page.evaluate(() => OM.ui.state.outletId);
+  await page.evaluate(() => { location.hash = '#/new/bill'; });
+  await page.waitForSelector('#entry #amount');
+  await page.fill('#amount', '777'); await page.fill('#description', 'half done');
+  await page.setInputFiles('[data-file-gal="bill"]', PNG);
+  await page.click('.cropper [data-act=use]');
+  await page.waitForSelector('#ph-bill img');
+  await page.waitForTimeout(800);
   await page.evaluate((o) => OM.db.put('kv', { at: new Date().toISOString(), how: 'native', type: 'bill', outletId: o, hash: '#/new/bill' }, 'cameraOpen'), outletId);
   await page.goto('about:blank');
   await page.goto(URL0 + '#/home');
   await page.waitForSelector('#entry #amount');
   assert.strictEqual(await page.evaluate(() => location.hash), '#/new/bill');
+  await page.waitForFunction(() => document.querySelector('#amount').value === '777' && document.querySelector('#description').value === 'half done');
+  await page.waitForSelector('#ph-bill img');
   await page.screenshot({ path: shots + '/r9-camera-back.png' });
   await until(() => reports.some((r) => r.kind === 'killed-in-camera'), 'killed-in-camera reported');
   assert.strictEqual(await page.evaluate(() => OM.db.get('kv', 'cameraOpen').then((x) => x === undefined)), true);
@@ -332,7 +358,7 @@ function build(name, change) {
     await page.waitForSelector('text=Bill / voucher');
     assert.strictEqual(await page.evaluate(() => location.hash), '#/home');
   }
-  console.log('  ✓ killed during the camera: back on the entry form and reported; bad or old notes ignored');
+  console.log('  ✓ killed during the camera: back on the entry form with its draft and photo, and reported; bad or old notes ignored');
 
   // ── updates ──
   const stamp = () => page.evaluate(() => [document.querySelector('meta[name=build]').content, self.CORE_BUILD, self.APP_BUILD].join());

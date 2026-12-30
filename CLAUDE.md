@@ -16,6 +16,10 @@ There is no build step and no npm dependencies:
 ```bash
 node test/backend.test.js          # all backend checks (Code.gs run against test/gas-mock.js); CI runs this before deploying
 node test/e2e.js                   # browser flow (offline save → online → uploaded); needs Playwright installed
+node test/photo.e2e.js             # in-app camera, crop, form drafts
+node test/ui.e2e.js                # home dashboard, PDF record (stubbed server answers)
+node test/integration.e2e.js       # the same screens against the real Code.gs on the mock
+node test/pdf-layout.js            # prints sample PDFs on A4 and Letter: one page per entry with photos
 node -e "new Function(require('fs').readFileSync('web/js/app.js','utf8'))"   # quick syntax check of the app
 ```
 
@@ -40,7 +44,7 @@ diff <(sed 's/\r//' backend/Code.gs) <(sed 's/\r//' backend/Code.personal.gs) | 
   2. Go to Deploy → Manage deployments → edit (pencil) → Version: *New version* → Deploy.
 
   The `/exec` URL in `web/config.js` stays the same across versions.
-- **New sheet columns:** `ensureSheet_` only runs inside `setup()`. When you add a column to `SCHEMA`, also add the header cell to the live sheet by hand (or through the Sheets API). Otherwise reads and writes silently ignore it.
+- **New sheet columns:** add the column to `SCHEMA` (and `TEXT_COLUMNS` if it holds text that looks like a number or date). `ensureSchema_` adds missing sheets and columns to the live DB on the first request after a deploy; it remembers the version in Script Property `SCHEMA_SIG`.
 
 ## Architecture
 
@@ -87,7 +91,9 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
 **Reports.**
 - `accounts_` returns filtered rows: type all/vouchers/bills, `status` all/paid/unpaid (vouchers count as paid), vendor, and the `q` search.
 - The app's live search (`accMatches`) must match `accSearchText_` on the server, so that the PDF contains exactly what is on screen.
-- `photosPdf_` renders HTML to PDF with up to 120 photos. It stores the result in `Exports/`, caches it by a hash of the filters and rows (Script Properties `pdf_<sig>`), and returns the bytes as base64 when they are 25 MB or less. The app shows the PDF itself (`pdfProgress`), because staff can't open the owner's Drive links.
+- `photosPdf_` renders HTML to PDF: one page per entry with photos (voucher and bill together), outlet name on top, entries without photos in a table at the end. A long list is made in parts of up to 120 photos: the app asks again with `offset = nextOffset` and `listSig`. Files go to `Exports/`; each is noted in the `PDF_Log` sheet, which is also how the same list gets the same PDF back. Change `PDF_LAYOUT` when the look changes. The app shows the PDF itself (`pdfProgress`), because staff can't open the owner's Drive links; `noData: true` skips the bytes.
+- `pdfDays_` (screen `#/pdfs`, `web/js/pdfs.js`) says for each day whether its PDF is made, changed since, partial or not made. It compares hashes of the entries with `PDF_Log.Days`, so anything printed about an entry must be in `pdfRowHash_`.
+- `dashboard_` feeds the home screen (`web/js/dash.js`).
 - `buildImprestSheets_` writes the "Outlet CMS — Imprest Registers" spreadsheet, one tab per outlet per month. `sendScheduledReports` refreshes it daily.
 - **Corrections** (`getRecord_` / `editRecord_`): ADMIN and MANAGER only. Editable fields are whitelisted per kind in `EDIT_FIELDS`. A reason is required. Each change is logged to `Logs` with action `editRecord`, the old and new values, and the user.
 
@@ -99,6 +105,9 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
 
 ## Gotchas
 
+- Take the script lock with `lock_()` / `unlock_()`, and write rows only with `appendObj_`, `updateRow_` and `deleteRow_`. A request remembers the sheets it has read (`MEMO_`); these helpers forget what changed. After waiting for another run without the lock, call `forget_(sheet)`.
+- Photos are taken with the in-app camera (`web/js/camera.js`): the phone's own camera app pushes Chrome out of memory on cheap phones and the form was lost. `web/js/draft.js` keeps a half-filled form so it comes back after a crash.
+- Screen files (`dash.js`, `pdfs.js`) load before `app.js`: read `OM.ui` inside functions, never at load time. New files must also go in the `SHELL` list in `web/sw.js`.
 - Every value written goes through `cellText_`, which puts an apostrophe before text starting with `=`, `+`, `-` or `@` so Sheets keeps it as text and never runs it as a formula. `unquote_` takes the apostrophe off again in `readAll_`, `findById_` and `findByClientId_`. Read rows through those functions, not with raw `getValues`.
 - Outbox entries record who saved them (`owner`). `OM.sync.run` uploads only the logged-in user's entries, so on a shared phone nothing is sent under the next person's login.
 - Sheets turns IDs like `54460` and dates into numbers or Dates unless the column is listed in `TEXT_COLUMNS`. `readAll_` and `fmtDate_` normalise dates to `yyyy-MM-dd` strings, and all date comparisons are string comparisons.

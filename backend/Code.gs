@@ -21,6 +21,9 @@ var HASH_ROUNDS = 200;          // password hashing rounds
 var MAX_LOGIN_FAILS = 5;        // then the username is locked for LOCK_MINUTES
 var LOCK_MINUTES = 15;
 var MAX_PHOTO_BYTES = 8 * 1024 * 1024;
+var MAX_LOG_ROWS = 20000;       // the daily job trims the Logs sheet above this...
+var KEEP_LOG_ROWS = 15000;      // ...down to about this many rows
+var JOB_BUDGET_MS = 4.5 * 60000;   // Apps Script stops a run at 6 minutes
 
 var ROLES = ['ADMIN', 'MANAGER', 'STAFF'];
 var FREQUENCIES = ['OFF', 'DAILY', 'WEEKLY', 'MONTHLY'];   // WEEKLY = Mondays, MONTHLY = 1st of month
@@ -51,15 +54,19 @@ var SCHEMA = {
                'Deposit_Slip_URL', 'Platform_Sales', 'Cancelled', 'Cash_Expenses'],
   Imprest_Reimbursements: ['Reimb_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Amount_INR', 'Mode',
                'Ref_No', 'Note', 'Proof_URL', 'Submitted_By', 'Created_On_Device', 'Synced_At', 'Cancelled'],
+  PDF_Log:    ['PDF_ID', 'Created_At', 'Created_By', 'Outlet_ID', 'Outlet_Name', 'From', 'To', 'Filters', 'Entries', 'Photos',
+               'Part', 'File_ID', 'File_Name', 'Sig', 'Days', 'Status_Skipped'],
   Settings:   ['Key', 'Value'],
   Logs:       ['Timestamp', 'Level', 'Action', 'User', 'Message', 'Details']
 };
 
-// Columns kept as plain text so Sheets never turns "2026-12-07" or "00123" into something else.
+// Columns kept as plain text so Sheets never turns "2026-12-07", "00123" or a note like "1/2" into something else.
 var TEXT_COLUMNS = ['Outlet_ID', 'Outlet_Code', 'User_ID', 'Username', 'Outlet_IDs', 'Value', 'Voucher_ID',
   'Client_ID', 'Date', 'Bill_Ref_No', 'Bill_ID', 'Bill_No', 'Entry_ID', 'Reimb_ID', 'Ref_No', 'Booklet_No', 'Key', 'Created_On_Device',
   'Synced_At', 'Paid_On', 'Created_At', 'Last_Login', 'Timestamp', 'Last_Report_Sent',
-  'Pay_Ref', 'Platform_Sales', 'Cancelled', 'Expense_From', 'Imprest_Amount'];
+  'Pay_Ref', 'Platform_Sales', 'Cancelled', 'Expense_From', 'Imprest_Amount',
+  'Outlet_Name', 'Area', 'Name', 'Vendor_Name', 'Category', 'Description', 'Note', 'Remarks', 'Message', 'Details',
+  'PDF_ID', 'From', 'To', 'Filters', 'File_ID', 'File_Name', 'Sig', 'Days'];
 
 var DEFAULT_LISTS = {
   CATEGORY: ['Raw Material', 'Milk', 'Ice', 'Bakery Purchase', 'Water', 'Cleaning', 'Maintenance',
@@ -108,17 +115,19 @@ function doGet() {
 function doPost(e) {
   var action = '(unknown)';
   var who = '';
+  resetMemo_(true);
   try {
     if (!isConfigured_()) fail_('NOT_CONFIGURED', 'Server is not set up yet. Run setup() in the Apps Script editor.');
     var body;
     try {
-      body = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+      body = JSON.parse((e && e.postData && e.postData.contents) || '{}') || {};
     } catch (parseErr) {
       fail_('BAD_REQUEST', 'Request was not valid JSON.');
     }
-    action = String(body.action || '');
-    var handler = ACTIONS[action];
+    action = String(body.action || '').slice(0, 60);
+    var handler = Object.prototype.hasOwnProperty.call(ACTIONS, action) ? ACTIONS[action] : null;
     if (!handler) fail_('BAD_REQUEST', 'Unknown action: ' + action);
+    ensureSchema_();
 
     var user = null;
     if (handler.auth !== false) {
@@ -127,12 +136,15 @@ function doPost(e) {
       if (handler.roles && handler.roles.indexOf(user.Role) === -1) {
         fail_('FORBIDDEN', 'Your role (' + user.Role + ') cannot do this.');
       }
+    } else {
+      who = clean_(body.data && body.data.username).slice(0, 60);     // so a failed login is logged with its username
     }
     var data = handler.fn(body.data || {}, user);
     return json_({ ok: true, data: data });
   } catch (err) {
     if (err instanceof UserError) {
-      if (err.code !== 'AUTH') log_('WARN', action, who, err.message, '');
+      // LOCKED is not logged: the wrong passwords before it were, and anyone can repeat it.
+      if (err.code !== 'AUTH' && err.code !== 'LOCKED') log_('WARN', action, who, err.message, '');
       return json_({ ok: false, code: err.code, error: err.message });
     }
     // Unexpected: log, alert the owner, tell the phone to retry later.
@@ -140,6 +152,8 @@ function doPost(e) {
     log_('ERROR', action, who, String(err && err.message || err), detail);
     notifyOwner_(action, String(err && err.message || err), detail);
     return json_({ ok: false, code: 'SERVER', error: 'Server error: ' + String(err && err.message || err) });
+  } finally {
+    resetMemo_(false);
   }
 }
 
@@ -157,9 +171,13 @@ var ACTIONS = {
   cancelRecord:     { fn: cancelRecord_, roles: ['ADMIN', 'MANAGER'] },
   accounts:         { fn: accounts_ },
   photosPdf:        { fn: photosPdf_ },
+  pdfDays:          { fn: pdfDays_ },
+  openPdf:          { fn: openPdf_ },
   imprest:          { fn: imprest_ },
   buildImprestSheet: { fn: buildImprestSheet_, roles: ['ADMIN', 'MANAGER'] },
   history:          { fn: history_ },
+  dashboard:        { fn: dashboard_ },
+  clientError:      { fn: clientError_ },
   markDuePaid:      { fn: markDuePaid_, roles: ['ADMIN', 'MANAGER'] },
   addListValue:     { fn: addListValue_, roles: ['ADMIN', 'MANAGER'] },
   saveList:         { fn: saveList_, roles: ['ADMIN'] },
@@ -195,6 +213,7 @@ function setup() {
     props.setProperty('DB_ID', db.getId());
   }
   Object.keys(SCHEMA).forEach(function (name) { ensureSheet_(db, name); });
+  props.setProperty('SCHEMA_SIG', schemaSig_());
   var blank = db.getSheetByName('Sheet1');
   if (blank && db.getSheets().length > 1) db.deleteSheet(blank);
 
@@ -272,8 +291,45 @@ function resetAdminPassword() {
 }
 
 function isConfigured_() {
-  var p = PropertiesService.getScriptProperties();
-  return !!(p.getProperty('DB_ID') && p.getProperty('PHOTO_FOLDER_ID') && p.getProperty('TOKEN_SECRET'));
+  return !!(prop_('DB_ID') && prop_('PHOTO_FOLDER_ID') && prop_('TOKEN_SECRET'));
+}
+
+/** Changes whenever SCHEMA or TEXT_COLUMNS changes. */
+function schemaSig_() {
+  return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, JSON.stringify([SCHEMA, TEXT_COLUMNS])));
+}
+
+/**
+ * Adds the sheets and columns a newer version of this script expects, the first time that version runs.
+ * Costs one property read when there is nothing to do. If it fails, the request carries on as before,
+ * the owner is told, and it is tried again 5 minutes later.
+ */
+function ensureSchema_() {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var sig = schemaSig_();
+    if (props.getProperty('SCHEMA_SIG') === sig) return;
+    var cache = CacheService.getScriptCache();
+    if (cache.get('schema_failed')) return;
+    var lock = LockService.getScriptLock();
+    if (!lock.tryLock(20000)) return;                              // busy: the next request does it
+    try {
+      if (props.getProperty('SCHEMA_SIG') === sig) return;         // another request just did it
+      Object.keys(SCHEMA).forEach(function (name) { ensureSheet_(db_(), name); });
+      SpreadsheetApp.flush();
+      props.setProperty('SCHEMA_SIG', sig);
+      log_('INFO', 'schema', '', 'Sheets brought up to date with this version', '');
+    } catch (e) {
+      cache.put('schema_failed', '1', 300);
+      throw e;
+    } finally {
+      dropMemo_();
+      lock.releaseLock();
+    }
+  } catch (err) {
+    log_('ERROR', 'schema', '', 'Could not update the sheets: ' + (err && err.message || err), String(err && err.stack || err));
+    notifyOwner_('schema', 'Could not update the sheets: ' + (err && err.message || err), String(err && err.stack || err));
+  }
 }
 
 function ensureSheet_(db, name) {
@@ -281,27 +337,82 @@ function ensureSheet_(db, name) {
   var sh = db.getSheetByName(name) || db.insertSheet(name);
   var lastCol = sh.getLastColumn();
   var existing = lastCol > 0 ? sh.getRange(1, 1, 1, lastCol).getValues()[0].map(String) : [];
+  var missing = [];
   if (existing.filter(String).length === 0) {
     sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
     sh.setFrozenRows(1);
   } else {
     // Add any column a newer version of this script expects, at the end. Never reorder or delete.
-    var missing = headers.filter(function (h) { return existing.indexOf(h) === -1; });
-    if (missing.length) sh.getRange(1, existing.length + 1, 1, missing.length).setValues([missing]).setFontWeight('bold');
+    missing = headers.filter(function (h) { return existing.indexOf(h) === -1; });
+    if (missing.length) {
+      growSheet_(sh, 1, existing.length + missing.length);
+      sh.getRange(1, existing.length + 1, 1, missing.length).setValues([missing]).setFontWeight('bold');
+    }
   }
   var all = sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String);
+  // For a column that was already there, only the empty rows below the data: turning a cell that holds a real date into text would show (and
+  // return) its serial number, e.g. 46363, and that entry would drop out of every total.
+  var empty = Math.max(sh.getLastRow(), 1) + 1, max = sh.getMaxRows();
   all.forEach(function (h, i) {
-    if (TEXT_COLUMNS.indexOf(h) !== -1) sh.getRange(2, i + 1, sh.getMaxRows() - 1, 1).setNumberFormat('@');
+    if (TEXT_COLUMNS.indexOf(h) === -1) return;
+    var from = missing.indexOf(h) !== -1 ? 2 : empty;
+    if (from <= max) sh.getRange(from, i + 1, max - from + 1, 1).setNumberFormat('@');
   });
   return sh;
+}
+
+/** A new tab has 26 columns and 1000 rows; writing outside them is an error. */
+function growSheet_(sh, rows, cols) {
+  if (sh.getMaxColumns() < cols) sh.insertColumnsAfter(sh.getMaxColumns(), cols - sh.getMaxColumns());
+  if (sh.getMaxRows() < rows) sh.insertRowsAfter(sh.getMaxRows(), rows - sh.getMaxRows());
 }
 
 // ───────────────────────── tiny table layer ─────────────────────────
 
 var DB_CACHE_ = null;
 function db_() {
-  if (!DB_CACHE_) DB_CACHE_ = SpreadsheetApp.openById(PropertiesService.getScriptProperties().getProperty('DB_ID'));
+  if (!DB_CACHE_) DB_CACHE_ = SpreadsheetApp.openById(prop_('DB_ID'));
   return DB_CACHE_;
+}
+
+/**
+ * What this request has already read, so a sheet used five times is fetched once.
+ * On only while doPost or the daily job runs (null otherwise). A sheet is forgotten when this run
+ * writes to it, and everything is forgotten when the script lock is taken (lock_), so checks made
+ * inside the lock always see other phones' rows.
+ */
+var MEMO_ = null;
+function resetMemo_(on) { MEMO_ = on ? { rows: {}, heads: {}, props: {} } : null; }
+function dropMemo_() { if (MEMO_) { MEMO_.rows = {}; MEMO_.heads = {}; } }
+function forget_(name) { if (MEMO_) delete MEMO_.rows[name]; }
+
+/** A Script Property that never changes after setup (IDs and keys). */
+function prop_(key) {
+  if (MEMO_ && MEMO_.props[key]) return MEMO_.props[key];
+  var v = PropertiesService.getScriptProperties().getProperty(key);
+  if (MEMO_) MEMO_.props[key] = v;
+  return v;
+}
+
+/**
+ * Takes the script lock and drops everything read before it. Always release with unlock_, which
+ * first writes out pending changes, so the next one in line sees them.
+ */
+function lock_() {
+  var lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    SpreadsheetApp.flush();
+  } catch (e) {
+    lock.releaseLock();
+    throw e;
+  }
+  dropMemo_();
+  return lock;
+}
+
+function unlock_(lock) {
+  try { SpreadsheetApp.flush(); } finally { lock.releaseLock(); }
 }
 
 function sheet_(name) {
@@ -314,20 +425,47 @@ function headers_(sh) {
   return sh.getRange(1, 1, 1, sh.getLastColumn()).getValues()[0].map(String);
 }
 
-/** All rows as objects. Each object gets _row = its sheet row number. */
-function readAll_(name) {
+/** headers_ of a database sheet, read once per request. */
+function headersOf_(name, sh) {
+  if (MEMO_ && MEMO_.heads[name]) return MEMO_.heads[name];
+  var h = headers_(sh || sheet_(name));
+  if (MEMO_) MEMO_.heads[name] = h;
+  return h;
+}
+
+function rowObj_(h, values, row) {
+  var o = { _row: row };
+  for (var j = 0; j < h.length; j++) o[h[j]] = values[j] instanceof Date ? fmtDate_(values[j]) : unquote_(values[j]);
+  return o;
+}
+
+function copyRow_(r) {
+  var o = {};
+  for (var k in r) o[k] = r[k];
+  return o;
+}
+
+/** Sheet rows from this row number to the end, as objects. */
+function readFrom_(name, firstRow) {
   var sh = sheet_(name);
   var last = sh.getLastRow();
-  if (last < 2) return [];
-  var h = headers_(sh);
-  var values = sh.getRange(2, 1, last - 1, h.length).getValues();
-  var out = [];
-  for (var i = 0; i < values.length; i++) {
-    var o = { _row: i + 2 };
-    for (var j = 0; j < h.length; j++) o[h[j]] = values[i][j] instanceof Date ? fmtDate_(values[i][j]) : unquote_(values[i][j]);
-    out.push(o);
-  }
-  return out;
+  if (last < firstRow) return [];
+  var h = headersOf_(name, sh);
+  return sh.getRange(firstRow, 1, last - firstRow + 1, h.length).getValues()
+    .map(function (v, i) { return rowObj_(h, v, firstRow + i); });
+}
+
+/** All rows as objects. Each object gets _row = its sheet row number. The caller may change them freely. */
+function readAll_(name) {
+  if (!MEMO_) return readFrom_(name, 2);
+  if (!MEMO_.rows[name]) MEMO_.rows[name] = readFrom_(name, 2);
+  return MEMO_.rows[name].map(copyRow_);
+}
+
+/** Only the newest n rows (all of them if this request already read the sheet: no extra call). */
+function readLast_(name, n) {
+  if (MEMO_ && MEMO_.rows[name]) return readAll_(name).slice(-n);
+  return readFrom_(name, Math.max(2, sheet_(name).getLastRow() - n + 1));
 }
 
 /** Rows of an entry sheet that are not cancelled. Use this for every total, balance and list. */
@@ -345,35 +483,46 @@ function unquote_(v) { return typeof v === 'string' && /^'[=+\-@]/.test(v) ? v.s
 
 function appendObj_(name, obj) {
   var sh = sheet_(name);
-  var h = headers_(sh);
+  var h = headersOf_(name, sh);
+  forget_(name);
   sh.appendRow(h.map(function (k) { return obj[k] === undefined || obj[k] === null ? '' : cellText_(obj[k]); }));
 }
 
+/**
+ * Writes only the cells named in patch. The rest of the row is never rewritten, so two people
+ * changing different things about the same row at once cannot undo each other.
+ */
 function updateRow_(name, row, patch) {
   var sh = sheet_(name);
-  var h = headers_(sh);
-  var range = sh.getRange(row, 1, 1, h.length);
-  var cur = range.getValues()[0];
-  h.forEach(function (k, i) { if (patch[k] !== undefined) cur[i] = patch[k]; });
-  // The whole row is written back, so old cells need the same protection as the new ones.
-  range.setValues([cur.map(cellText_)]);
+  var h = headersOf_(name, sh);
+  forget_(name);
+  for (var i = 0; i < h.length; i++) {
+    if (patch[h[i]] === undefined) continue;
+    var from = i, vals = [];
+    while (i < h.length && patch[h[i]] !== undefined) vals.push(cellText_(patch[h[i++]]));
+    sh.getRange(row, from + 1, 1, vals.length).setValues([vals]);
+  }
+}
+
+function deleteRow_(name, row) {
+  forget_(name);
+  sheet_(name).deleteRow(row);
 }
 
 /** Returns the existing record for this Client_ID, or null. */
 function findByClientId_(name, clientId) {
+  return findRow_(name, 'Client_ID', clientId);
+}
+
+/** Always reads the sheet, never this request's memory. Reads one column, then the one row. Newest match wins. */
+function findRow_(name, colName, value) {
   var sh = sheet_(name);
   var last = sh.getLastRow();
   if (last < 2) return null;
-  var h = headers_(sh);
-  var col = h.indexOf('Client_ID') + 1;
-  var ids = sh.getRange(2, col, last - 1, 1).getValues();
+  var h = headersOf_(name, sh);
+  var ids = sh.getRange(2, h.indexOf(colName) + 1, last - 1, 1).getValues();
   for (var i = ids.length - 1; i >= 0; i--) {
-    if (String(ids[i][0]) === clientId) {
-      var row = sh.getRange(i + 2, 1, 1, h.length).getValues()[0];
-      var o = { _row: i + 2 };
-      h.forEach(function (k, j) { o[k] = row[j] instanceof Date ? fmtDate_(row[j]) : unquote_(row[j]); });
-      return o;
-    }
+    if (String(ids[i][0]) === value) return rowObj_(h, sh.getRange(i + 2, 1, 1, h.length).getValues()[0], i + 2);
   }
   return null;
 }
@@ -381,33 +530,46 @@ function findByClientId_(name, clientId) {
 // ───────────────────────── auth ─────────────────────────
 
 function login_(d) {
-  var username = String(d.username || '').trim().toLowerCase();
+  var typed = clean_(d.username).slice(0, 60).toLowerCase();
   var password = String(d.password || '');
-  if (!username || !password) fail_('VALIDATION', 'Enter username and password.');
+  if (!typed || !password) fail_('VALIDATION', 'Enter username and password.');
 
+  // Exactly as typed first; then "Scheme 140" also finds scheme140 (phones add spaces and capitals).
+  var users = readAll_('Users');
+  function byName(name) { return users.filter(function (u) { return String(u.Username).toLowerCase() === name; })[0]; }
+  var squeezed = typed.replace(/\s+/g, '');
+  var user = byName(typed) || (squeezed ? byName(squeezed) : null);
+
+  // Count against the login itself, so adding spaces does not give extra guesses.
   var cache = CacheService.getScriptCache();
-  var failKey = 'fails_' + username;
+  var failKey = failKey_(user ? user.Username : squeezed);
   var fails = Number(cache.get(failKey) || 0);
   if (fails >= MAX_LOGIN_FAILS) fail_('LOCKED', 'Too many wrong attempts. Try again in ' + LOCK_MINUTES + ' minutes.');
 
-  var user = readAll_('Users').filter(function (u) { return String(u.Username).toLowerCase() === username; })[0];
   if (!user || hashPassword_(password, String(user.Salt)) !== String(user.Pass_Hash)) {
     cache.put(failKey, String(fails + 1), LOCK_MINUTES * 60);
-    log_('WARN', 'login', username, 'Wrong username or password', '');
-    fail_('VALIDATION', 'Wrong username or password.');
+    fail_('VALIDATION', 'Wrong username or password.' +
+      (fails + 1 >= MAX_LOGIN_FAILS ? ' Too many wrong attempts: wait ' + LOCK_MINUTES + ' minutes, or ask your admin for a new password.' : ''));
   }
   if (!isTrue_(user.Active)) fail_('VALIDATION', 'This user is disabled. Ask your admin.');
   cache.remove(failKey);
   updateRow_('Users', user._row, { Last_Login: nowStamp_() });
   log_('INFO', 'login', user.Username, 'Logged in', '');
-  return { token: makeToken_(user.User_ID), bootstrap: bootstrap_({}, user) };
+  return { token: makeToken_(user.User_ID, user.Salt), bootstrap: bootstrap_({}, user) };
 }
+
+function failKey_(username) { return 'fails_' + String(username).toLowerCase(); }
 
 function authenticate_(token) {
   if (!token) fail_('AUTH', 'Please log in.');
   var parts = String(token).split('.');
   if (parts.length !== 2) fail_('AUTH', 'Session invalid. Please log in again.');
-  var payload = Utilities.newBlob(Utilities.base64DecodeWebSafe(parts[0])).getDataAsString();
+  var payload;
+  try {
+    payload = Utilities.newBlob(Utilities.base64DecodeWebSafe(parts[0])).getDataAsString();
+  } catch (e) {
+    fail_('AUTH', 'Session invalid. Please log in again.');
+  }
   if (sign_(payload) !== parts[1]) fail_('AUTH', 'Session invalid. Please log in again.');
   var bits = payload.split('|');
   if (Number(bits[1]) < Date.now()) fail_('AUTH', 'Session expired. Please log in again.');
@@ -418,19 +580,18 @@ function authenticate_(token) {
   return user;
 }
 
-function makeToken_(userId) {
-  var user = readAll_('Users').filter(function (u) { return String(u.User_ID) === String(userId); })[0];
-  var payload = userId + '|' + (Date.now() + TOKEN_DAYS * 86400000) + '|' + String(user.Salt).slice(0, 6);
+function makeToken_(userId, salt) {
+  var payload = userId + '|' + (Date.now() + TOKEN_DAYS * 86400000) + '|' + String(salt).slice(0, 6);
   return Utilities.base64EncodeWebSafe(payload) + '.' + sign_(payload);
 }
 
 function sign_(payload) {
-  var secret = PropertiesService.getScriptProperties().getProperty('TOKEN_SECRET');
+  var secret = prop_('TOKEN_SECRET');
   return Utilities.base64EncodeWebSafe(Utilities.computeHmacSha256Signature(payload, secret));
 }
 
 function hashPassword_(password, salt) {
-  var pepper = PropertiesService.getScriptProperties().getProperty('PEPPER');
+  var pepper = prop_('PEPPER');
   var digest = Utilities.computeHmacSha256Signature(salt + ':' + password, pepper);
   for (var i = 1; i < HASH_ROUNDS; i++) {
     digest = Utilities.computeHmacSignature(Utilities.MacAlgorithm.HMAC_SHA_256, digest,
@@ -445,9 +606,21 @@ function changePassword_(d, user) {
   }
   checkPasswordRules_(d.newPassword);
   var salt = randomString_(16);
-  updateRow_('Users', user._row, { Pass_Hash: hashPassword_(String(d.newPassword), salt), Salt: salt });
+  updateUser_(user.User_ID, { Pass_Hash: hashPassword_(String(d.newPassword), salt), Salt: salt });
   log_('INFO', 'changePassword', user.Username, 'Password changed', '');
-  return { token: makeToken_(user.User_ID) };
+  return { token: makeToken_(user.User_ID, salt) };
+}
+
+/** Changes one user, found again inside the lock: rows move up when another user is deleted. */
+function updateUser_(userId, patch) {
+  var lock = lock_();
+  try {
+    var user = findRow_('Users', 'User_ID', String(userId));
+    if (!user) fail_('AUTH', 'User disabled. Please contact your admin.');
+    updateRow_('Users', user._row, patch);
+  } finally {
+    unlock_(lock);
+  }
 }
 
 function checkPasswordRules_(p) {
@@ -467,20 +640,11 @@ function bootstrap_(d, user) {
                openingBankingDue: Number(o.Opening_Banking_Due) || 0, active: isTrue_(o.Active),
                expenseFrom: expenseFrom_(o) };
     });
-  var lists = { VENDOR: [], CATEGORY: [], PAYMENT_MODE: [], PLATFORM: [] };
-  readAll_('Lists').forEach(function (l) {
-    if (!lists[l.Type]) return;
-    if (!isTrue_(l.Active) && user.Role !== 'ADMIN') return;
-    if (l.Outlet_ID && !canAccessOutlet_(user, l.Outlet_ID)) return;
-    lists[l.Type].push({ value: String(l.Value), outletId: String(l.Outlet_ID || ''), active: isTrue_(l.Active) });
-  });
-  var settings = {};
-  if (user.Role === 'ADMIN') readAll_('Settings').forEach(function (s) { settings[s.Key] = String(s.Value); });
+  var settings = user.Role === 'ADMIN' ? settings_() : {};
   return {
-    user: { id: String(user.User_ID), name: String(user.Name), username: String(user.Username), role: String(user.Role),
-            email: String(user.Email || ''), reportFrequency: String(user.Report_Frequency || 'OFF') },
+    user: userInfo_(user),
     outlets: outlets,
-    lists: lists,
+    lists: lists_(user),
     settings: settings,
     reimburseModes: REIMBURSE_MODES,
     hints: voucherHints_(outlets),
@@ -488,18 +652,40 @@ function bootstrap_(d, user) {
   };
 }
 
+function userInfo_(user) {
+  return { id: String(user.User_ID), name: String(user.Name), username: String(user.Username), role: String(user.Role),
+           email: String(user.Email || ''), reportFrequency: String(user.Report_Frequency || 'OFF') };
+}
+
+function settings_() {
+  var settings = {};
+  readAll_('Settings').forEach(function (s) { settings[s.Key] = String(s.Value); });
+  return settings;
+}
+
+/** The drop-down lists this user sees. */
+function lists_(user) {
+  var lists = { VENDOR: [], CATEGORY: [], PAYMENT_MODE: [], PLATFORM: [] };
+  readAll_('Lists').forEach(function (l) {
+    if (!lists[l.Type]) return;
+    if (!isTrue_(l.Active) && user.Role !== 'ADMIN') return;
+    if (l.Outlet_ID && !canAccessOutlet_(user, l.Outlet_ID)) return;
+    lists[l.Type].push({ value: String(l.Value), outletId: String(l.Outlet_ID || ''), active: isTrue_(l.Active) });
+  });
+  return lists;
+}
+
 /**
  * For fast filling, per outlet: the last booklet voucher no. used, and for each vendor the
- * category / paid-by / description used last time. Built from the latest 1500 vouchers.
+ * category / paid-by / description used last time. Built from the latest 1500 rows.
  */
 function voucherHints_(outlets) {
   var ids = {};
   outlets.forEach(function (o) { ids[o.id] = true; });
   var out = {};
-  var rows = liveAll_('Vouchers');
-  rows.slice(Math.max(0, rows.length - 1500)).forEach(function (v) {
+  readLast_('Vouchers', 1500).forEach(function (v) {
     var id = String(v.Outlet_ID);
-    if (!ids[id]) return;
+    if (!ids[id] || String(v.Cancelled || '')) return;
     var h = out[id] = out[id] || { lastBooklet: '', vendors: {} };
     if (String(v.Booklet_No || '')) h.lastBooklet = String(v.Booklet_No);
     if (v.Vendor_Name) h.vendors[String(v.Vendor_Name)] = { category: String(v.Category || ''), paymentMode: String(v.Payment_Mode || ''),
@@ -527,30 +713,44 @@ function requireOutlet_(user, outletId) {
 function submitVoucher_(d, user) {
   return saveRecord_('Vouchers', 'VCH', d, user, function (outlet) {
     var amount = requireAmount_(d.amount);
-    if (!d.vendor) fail_('VALIDATION', 'Vendor is required.');
+    if (!clean_(d.vendor)) fail_('VALIDATION', 'Vendor is required.');
     if (!d.photos || !d.photos.voucher) fail_('VALIDATION', 'Voucher photo or PDF is required.');
     // Optional number printed on the outlet's own voucher booklet. Must not repeat within the outlet.
-    var booklet = clean_(d.bookletNo).slice(0, 30);
-    requireBookletFree_(outlet.Outlet_ID, booklet, '');
-    return {
-      Booklet_No: booklet,
+    var fields = {
+      Booklet_No: clean_(d.bookletNo).slice(0, 30),
       Date: requireDate_(d.date), Vendor_Name: clean_(d.vendor), Category: clean_(d.category),
       Description: clean_(d.description), Amount_INR: amount, Bill_Ref_No: clean_(d.billRef),
-      Payment_Mode: clean_(d.paymentMode) || 'Imprest Cash', Status: 'SUBMITTED'
+      Payment_Mode: usualMode_(clean_(d.paymentMode) || 'Imprest Cash'), Status: 'SUBMITTED'
     };
+    requireBookletFree_(outlet.Outlet_ID, fields.Booklet_No, '', fields);
+    return fields;
   }, { voucher: 'Voucher_Photo_URL', bill: 'Bill_Photo_URL' }, function (outlet, fields) {
-    requireBookletFree_(outlet.Outlet_ID, fields.Booklet_No, '');
+    requireBookletFree_(outlet.Outlet_ID, fields.Booklet_No, '', fields);
   });
 }
 
-/** Booklet numbers must not repeat within an outlet (any live voucher other than exceptId). */
-function requireBookletFree_(outletId, booklet, exceptId) {
+/** "imprest cash" → "Imprest Cash": only the exact spelling moves the imprest. An unknown mode is kept as sent. */
+function usualMode_(mode) {
+  return voucherPayModes_().filter(function (m) { return m.toLowerCase() === mode.toLowerCase(); })[0] || mode;
+}
+
+/**
+ * Booklet numbers must not repeat within an outlet (any live voucher other than exceptId).
+ * fields = the new voucher being saved, to tell "same voucher sent again" from "wrong number".
+ */
+function requireBookletFree_(outletId, booklet, exceptId, fields) {
   if (!booklet) return;
   var used = liveAll_('Vouchers').filter(function (v) {
     return String(v.Outlet_ID) === String(outletId) && String(v.Voucher_ID) !== String(exceptId) &&
       String(v.Booklet_No || '').toLowerCase() === String(booklet).toLowerCase();
   })[0];
-  if (used) fail_('VALIDATION', 'Booklet voucher no. ' + booklet + ' is already used on ' + used.Voucher_ID + ' (' + used.Date + '). Check the number.');
+  if (!used) return;
+  var same = fields && String(used.Date) === fields.Date && round2_(Number(used.Amount_INR) || 0) === fields.Amount_INR &&
+    String(used.Vendor_Name).trim().toLowerCase() === fields.Vendor_Name.toLowerCase();
+  fail_('VALIDATION', 'Booklet voucher no. ' + booklet + ' is already used on ' + used.Voucher_ID + ' (' + used.Date + ', ' +
+    used.Vendor_Name + ', ₹' + used.Amount_INR + '). ' + (same
+      ? 'This voucher looks already saved: same date, vendor and amount. Check it in History; if it is there, do not send it again.'
+      : 'Check the number printed on the paper voucher and enter it again with the right number, or leave the booklet number empty.'));
 }
 
 /** One daily cash entry per outlet per day (any live entry other than exceptId). */
@@ -563,7 +763,7 @@ function requireDayFree_(outletId, date, exceptId) {
 
 function submitDueBill_(d, user) {
   return saveRecord_('Due_Bills', 'DUE', d, user, function () {
-    if (!d.vendor) fail_('VALIDATION', 'Vendor is required.');
+    if (!clean_(d.vendor)) fail_('VALIDATION', 'Vendor is required.');
     return {
       Date: requireDate_(d.date), Vendor_Name: clean_(d.vendor), Amount_INR: requireAmount_(d.amount),
       Bill_No: clean_(d.billNo), Note: clean_(d.note), Status: 'DUE'
@@ -656,57 +856,73 @@ function saveRecord_(sheetName, prefix, d, user, buildFields, photoColumns, chec
       urls[photoColumns[kind]] = file.getUrl();
     });
   } catch (photoErr) {
-    savedFiles.forEach(function (f) { f.setTrashed(true); });
+    trashFiles_(savedFiles);
     throw photoErr;
   }
 
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+  var lock;
+  try {
+    lock = lock_();
+  } catch (lockErr) {
+    trashFiles_(savedFiles);         // nothing saved; the phone sends it all again
+    throw lockErr;
+  }
+  var id, row = {};
   try {
     // The same entry can arrive twice a moment apart (phone retry, background upload).
-    // flush() drops this run's cached sheet reads so the row another run just added is seen,
+    // lock_ drops this run's earlier sheet reads so the row another run just added is seen,
     // and the cache marker catches it even if the sheet read is still behind.
-    SpreadsheetApp.flush();
     var cache = CacheService.getScriptCache();
     var marker = 'cid_' + sheetName + '_' + clientId;
     var again = findByClientId_(sheetName, clientId);
     if (!again && cache.get(marker)) {
-      savedFiles.forEach(function (f) { f.setTrashed(true); });
+      trashFiles_(savedFiles);
       return { id: cache.get(marker), duplicate: true };
     }
     if (again) {
-      savedFiles.forEach(function (f) { f.setTrashed(true); });
+      trashFiles_(savedFiles);
       return { id: again[idCol], duplicate: true, record: publicRecord_(again) };
     }
-    if (checkInLock) {
+    try {
+      if (checkInLock) checkInLock(outlet, fields);
+      id = nextId_(prefix, outlet.Outlet_Code, fields.Date);
+      Object.keys(fields).forEach(function (k) { row[k] = fields[k]; });
+      Object.keys(urls).forEach(function (k) { row[k] = urls[k]; });
+      row[idCol] = id;
+      row.Client_ID = clientId;
+      row.Outlet_ID = String(outlet.Outlet_ID);
+      row.Outlet_Name = String(outlet.Outlet_Name);
+      row.Submitted_By = String(user.Name) + ' (' + user.Username + ')';
+      row.Created_On_Device = clean_(d.createdAt);
+      row.Synced_At = nowStamp_();
+      appendObj_(sheetName, row);
+      SpreadsheetApp.flush();
+    } catch (saveErr) {
+      // Drop the photos only when the row is certainly not in the sheet: a stray file is better than a lost photo.
+      var landed = true;
+      try { landed = !!findByClientId_(sheetName, clientId); } catch (e) { /* cannot tell: keep them */ }
+      if (!landed) trashFiles_(savedFiles);
+      throw saveErr;
+    }
+    cache.put(marker, id, 21600);
+    if (row.Vendor_Name) {
       try {
-        checkInLock(outlet, fields);
-      } catch (ruleErr) {
-        savedFiles.forEach(function (f) { f.setTrashed(true); });
-        throw ruleErr;
+        rememberVendor_(String(row.Vendor_Name), row.Outlet_ID);
+      } catch (e) {
+        log_('WARN', 'rememberVendor', user.Username, 'Vendor list not updated: ' + e.message, '');   // the entry itself is saved
       }
     }
-    var id = nextId_(prefix, outlet.Outlet_Code, fields.Date);
-    var row = {};
-    Object.keys(fields).forEach(function (k) { row[k] = fields[k]; });
-    Object.keys(urls).forEach(function (k) { row[k] = urls[k]; });
-    row[idCol] = id;
-    row.Client_ID = clientId;
-    row.Outlet_ID = String(outlet.Outlet_ID);
-    row.Outlet_Name = String(outlet.Outlet_Name);
-    row.Submitted_By = String(user.Name) + ' (' + user.Username + ')';
-    row.Created_On_Device = clean_(d.createdAt);
-    row.Synced_At = nowStamp_();
-    appendObj_(sheetName, row);
-    SpreadsheetApp.flush();
-    cache.put(marker, id, 21600);
-    if (row.Vendor_Name) rememberVendor_(String(row.Vendor_Name), row.Outlet_ID);
-    SpreadsheetApp.flush();
-    log_('INFO', sheetName, user.Username, 'Saved ' + id, '');
-    return { id: id, duplicate: false, record: publicRecord_(row) };
   } finally {
-    lock.releaseLock();
+    unlock_(lock);
   }
+  log_('INFO', sheetName, user.Username, 'Saved ' + id, '');
+  return { id: id, duplicate: false, record: publicRecord_(row) };
+}
+
+function trashFiles_(files) {
+  files.forEach(function (f) {
+    try { f.setTrashed(true); } catch (e) { console.error('Could not trash ' + f.getName() + ': ' + e); }
+  });
 }
 
 /**
@@ -726,29 +942,42 @@ function rememberVendor_(value, outletId) {
   appendObj_('Lists', { Type: 'VENDOR', Value: value, Outlet_ID: String(outletId), Active: 'TRUE' });
 }
 
-/** Per outlet, per month running number: VCH-VJN-202612-001 */
+/** Per outlet, per month running number: VCH-VJN-202612-001 (…-1000 after 999, never back to 000) */
 function nextId_(prefix, outletCode, date) {
   var ym = String(date).slice(0, 7).replace('-', '');
   var key = 'seq_' + prefix + '_' + outletCode + '_' + ym;
   var props = PropertiesService.getScriptProperties();
   var n = Number(props.getProperty(key) || 0) + 1;
   props.setProperty(key, String(n));
-  return prefix + '-' + outletCode + '-' + ym + '-' + ('00' + n).slice(-3);
+  return prefix + '-' + outletCode + '-' + ym + '-' + (n < 1000 ? ('00' + n).slice(-3) : n);
 }
 
 function savePhoto_(photo, outlet, date, baseName) {
-  if (!photo.data) fail_('VALIDATION', 'File is empty. Add it again.');
+  if (!photo.data || typeof photo.data !== 'string') fail_('VALIDATION', 'File is empty. Add it again.');
   var mime = String(photo.mime || 'image/jpeg');
   if (!/^(image\/(jpeg|png|webp)|application\/pdf)$/.test(mime)) fail_('VALIDATION', 'File must be a JPG, PNG, WEBP photo or a PDF.');
-  var bytes = Utilities.base64Decode(photo.data);
+  // Refused, not a server error: the phone would send the same broken file again and again.
+  var bytes = [];
+  try { bytes = Utilities.base64Decode(photo.data); } catch (e) { fail_('VALIDATION', 'File did not arrive properly. Add it again.'); }
   if (bytes.length > MAX_PHOTO_BYTES) fail_('VALIDATION', 'File is too large (max 8 MB).');
+  mime = fileType_(bytes);
+  if (!mime) fail_('VALIDATION', 'This file is damaged or is not a photo or PDF. Add it again.');
   var folder = subFolder_(subFolder_(rootPhotoFolder_(), outlet.Outlet_Code + ' — ' + outlet.Outlet_Name), String(date).slice(0, 7));
   var ext = mime === 'application/pdf' ? '.pdf' : mime === 'image/png' ? '.png' : mime === 'image/webp' ? '.webp' : '.jpg';
   return folder.createFile(Utilities.newBlob(bytes, mime, baseName + ext));
 }
 
+/** What the bytes really are, whatever the phone called them. '' = not a file we take. */
+function fileType_(bytes) {
+  var head = bytes.slice(0, 1024).map(function (b) { return String.fromCharCode(b & 255); }).join('');
+  if (head.slice(0, 2) === '\xff\xd8') return 'image/jpeg';
+  if (head.slice(0, 4) === '\x89PNG') return 'image/png';
+  if (head.slice(0, 4) === 'RIFF' && head.slice(8, 12) === 'WEBP') return 'image/webp';
+  return head.indexOf('%PDF') !== -1 ? 'application/pdf' : '';     // a PDF may have a few bytes in front
+}
+
 function rootPhotoFolder_() {
-  return DriveApp.getFolderById(PropertiesService.getScriptProperties().getProperty('PHOTO_FOLDER_ID'));
+  return DriveApp.getFolderById(prop_('PHOTO_FOLDER_ID'));
 }
 
 function subFolder_(parent, name) {
@@ -773,21 +1002,7 @@ var ATTACH_SLOTS = {
 };
 
 function findById_(sheetName, idCol, id) {
-  var sh = sheet_(sheetName);
-  var last = sh.getLastRow();
-  if (last < 2) return null;
-  var h = headers_(sh);
-  var col = h.indexOf(idCol) + 1;
-  var ids = sh.getRange(2, col, last - 1, 1).getValues();
-  for (var i = 0; i < ids.length; i++) {
-    if (String(ids[i][0]) === id) {
-      var row = sh.getRange(i + 2, 1, 1, h.length).getValues()[0];
-      var o = { _row: i + 2 };
-      h.forEach(function (k, j) { o[k] = row[j] instanceof Date ? fmtDate_(row[j]) : unquote_(row[j]); });
-      return o;
-    }
-  }
-  return null;
+  return findRow_(sheetName, idCol, id);
 }
 
 /**
@@ -811,20 +1026,23 @@ function attachPhoto_(d, user) {
   if (String(rec[col] || '')) return { id: id, url: String(rec[col]), already: true };
 
   var file = savePhoto_(photo, outlet, rec.Date, slot.prefix + '_' + d.kind + '_' + id + '_added');
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+  var patch = {}, written = false, lock = null;
+  patch[col] = file.getUrl();
   try {
+    lock = lock_();
     var again = findById_(slot.sheet, slot.idCol, id);
-    if (String(again[col] || '')) { file.setTrashed(true); return { id: id, url: String(again[col]), already: true }; }
-    var patch = {};
-    patch[col] = file.getUrl();
+    if (!again || String(again.Cancelled || '')) fail_('VALIDATION', 'Entry ' + id + ' is cancelled.');
+    if (String(again[col] || '')) { trashFiles_([file]); return { id: id, url: String(again[col]), already: true }; }
+    written = true;
     updateRow_(slot.sheet, again._row, patch);
-    SpreadsheetApp.flush();
-    log_('INFO', 'attachPhoto', user.Username, 'Added ' + d.kind + ' photo to ' + id + ' at ' + nowStamp_(), file.getUrl());
-    return { id: id, url: patch[col], already: false };
+  } catch (e) {
+    if (!written) trashFiles_([file]);
+    throw e;
   } finally {
-    lock.releaseLock();
+    if (lock) unlock_(lock);
   }
+  log_('INFO', 'attachPhoto', user.Username, 'Added ' + d.kind + ' photo to ' + id + ' at ' + nowStamp_(), file.getUrl());
+  return { id: id, url: patch[col], already: false };
 }
 
 // ───────────────────────── accounts (vouchers + bills, all outlets) ─────────────────────────
@@ -893,7 +1111,24 @@ function accSearchText_(r) {
 
 // ───────────────────────── PDF of voucher / bill photos ─────────────────────────
 
-var PDF_MAX_PHOTOS = 120;   // keeps one export inside Apps Script's time and size limits
+var PDF_LAYOUT = 'v2';                       // change when the look changes, so PDFs in the old look are not handed out again
+var PDF_MAX_PHOTOS = 120;                    // photos in one PDF; a longer list goes on in the next part
+var PDF_MAX_ENTRIES = 1500;                  // entries in one PDF (keeps the Days cell far below Sheets' 50,000 characters)
+var PDF_MAX_BYTES = 22 * 1024 * 1024;        // photo bytes in one PDF: stays below PDF_INLINE_MAX, and below 50 MB as base64
+var PDF_INLINE_MAX = 25 * 1024 * 1024;       // send the PDF itself to the phone up to this size
+var PDF_COLLECT_MS = 4 * 60 * 1000;          // stop adding photos after this long (Apps Script ends a run at 6 minutes)
+var PDF_WAIT_MS = 4 * 60 * 1000;             // how long a second identical request waits for the first one
+var PDF_WAIT_THEN_MAKE_MS = 90 * 1000;       // after waiting longer than this there is no time left to make it ourselves
+
+// Room for one entry (its header and photos) on a page, in CSS pixels (96 per inch). With 1 inch margins
+// A4 leaves 602 x 931 and Letter 624 x 864; this stays inside both with some to spare.
+var PDF_PAGE_W = 590;
+var PDF_PAGE_H = 800;
+var PDF_CAPTION_H = 24;                      // "Voucher" / "Bill" above each photo
+
+// PDF_Log.Status_Skipped: empty = this PDF counts for the days it covers, else why it does not.
+var PDF_SKIP_DELETED = 'FILE_DELETED';
+var PDF_SKIP_CANCELLED = 'CANCELLED_LIST';
 
 function driveIdFromUrl_(url) {
   var m = /\/d\/([A-Za-z0-9_-]{10,})/.exec(String(url || '')) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(String(url || ''));
@@ -906,89 +1141,535 @@ function htmlEsc_(s) {
   });
 }
 
-/**
- * Builds one PDF with the voucher and bill photos for the same filters as Accounts,
- * ordered date / vendor / voucher wise. Saves it in Drive and returns its link.
- */
-function photosPdf_(d, user) {
-  var data = accounts_(d, user);
-  // Same filters and nothing changed since → hand back the PDF made last time (instant).
-  var sig = Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5,
-    JSON.stringify([d.outletId, d.group, data.from, data.to, d.vendor, d.type, d.status, d.q, data.rows.map(function (r) {
-      return [r.id, r.amount, r.date, r.vendor, r.status, r.voucherUrl, r.billUrl]; })])));
-  var props = PropertiesService.getScriptProperties();
-  var cached = props.getProperty('pdf_' + sig);
-  if (cached) {
-    try {
-      var old = DriveApp.getFileById(cached);
-      if (!old.isTrashed()) return pdfResult_(old, JSON.parse(props.getProperty('pdfmeta_' + sig) || '{}'), true);
-    } catch (e) { /* made again below */ }
-  }
-  var by = String(d.group || 'date');
-  var rows = data.rows.slice();
-  if (by === 'vendor') rows.sort(function (a, b) { return a.vendor !== b.vendor ? (a.vendor < b.vendor ? -1 : 1) : (a.date < b.date ? -1 : 1); });
-  else if (by === 'voucher') rows.sort(function (a, b) { return a.id < b.id ? -1 : 1; });
-  else rows.sort(function (a, b) { return a.date !== b.date ? (a.date < b.date ? -1 : 1) : (a.id < b.id ? -1 : 1); });
-
-  var photoCount = 0, skipped = 0, parts = [];
-  rows.forEach(function (r) {
-    var pics = [];
-    [['Voucher', r.voucherUrl], ['Bill', r.billUrl]].forEach(function (p) {
-      if (!p[1]) return;
-      var id = driveIdFromUrl_(p[1]);
-      if (!id) return;
-      if (photoCount >= PDF_MAX_PHOTOS) { skipped++; return; }
-      try {
-        var blob = DriveApp.getFileById(id).getBlob();
-        var mime = blob.getContentType();
-        if (/^image\//.test(mime)) {
-          pics.push('<div class="pic"><div class="cap">' + p[0] + '</div><img src="data:' + mime + ';base64,' +
-            Utilities.base64Encode(blob.getBytes()) + '"></div>');
-          photoCount++;
-        } else {
-          pics.push('<div class="pic"><div class="cap">' + p[0] + ' (PDF file — open link)</div><a href="' + htmlEsc_(p[1]) + '">' + htmlEsc_(p[1]) + '</a></div>');
-        }
-      } catch (e) {
-        pics.push('<div class="pic"><div class="cap">' + p[0] + ' — could not open file</div></div>');
-      }
-    });
-    parts.push('<div class="entry"><div class="hd"><b>' + htmlEsc_(r.date) + ' · ' + htmlEsc_(r.id) + (r.booklet ? ' · Booklet ' + htmlEsc_(r.booklet) : '') + ' · ' + htmlEsc_(r.vendor) +
-      '</b><span>₹' + r.amount.toFixed(2) + '</span></div><div class="sub">' + htmlEsc_(r.outlet) + ' · ' + htmlEsc_(r.kind) + ' · ' +
-      htmlEsc_(r.status) + (r.ref ? ' · Ref ' + htmlEsc_(r.ref) : '') + (r.description ? ' · ' + htmlEsc_(r.description) : '') + '</div>' +
-      (pics.length ? pics.join('') : '<div class="none">No photo attached</div>') + '</div>');
-  });
-  if (!rows.length) fail_('VALIDATION', 'Nothing in this period.');
-
-  var title = (companyName_() || APP_NAME) + ' — Voucher & bill photos';
-  var sub = (d.outletId && d.outletId !== 'ALL' ? requireOutletForRead_(user, d.outletId).Outlet_Name : 'All outlets') + ' · ' +
-    { date: 'Date wise', vendor: 'Vendor wise', voucher: 'Voucher wise' }[by] + ' · ' + data.from + ' to ' + data.to +
-    ' · ' + rows.length + ' entries · Total ₹' + data.total.toFixed(2);
-  var html = '<html><head><meta charset="utf-8"><style>' +
-    'body{font-family:Arial,sans-serif;font-size:11px;color:#0f172a}h1{font-size:16px;margin:0}.top{color:#64748b;margin:2px 0 12px}' +
-    '.entry{page-break-inside:avoid;border-top:2px solid #0f172a;padding:8px 0 10px}.hd{display:flex;justify-content:space-between;font-size:12px}' +
-    '.sub{color:#475569;margin:2px 0 6px}.pic{margin:6px 0}.cap{font-weight:bold;margin-bottom:3px}img{max-width:100%;max-height:820px}' +
-    '.none{color:#b45309}.warn{color:#b45309;margin-top:12px}</style></head><body>' +
-    '<h1>' + htmlEsc_(title) + '</h1><div class="top">' + htmlEsc_(sub) + '</div>' + parts.join('') +
-    (skipped ? '<div class="warn">' + skipped + ' more photo(s) not included (max ' + PDF_MAX_PHOTOS + ' per PDF). Pick a shorter date range.</div>' : '') +
-    '</body></html>';
-  var name = 'Photos ' + by + ' ' + data.from + ' to ' + data.to + '.pdf';
-  var pdf = Utilities.newBlob(html, 'text/html', 'photos.html').getAs('application/pdf').setName(name);
-  var file = subFolder_(rootPhotoFolder_(), 'Exports').createFile(pdf);
-  log_('INFO', 'photosPdf', user.Username, 'Made ' + name + ' (' + photoCount + ' photos)', file.getUrl());
-  var meta = { photos: photoCount, skipped: skipped, entries: rows.length };
-  props.setProperty('pdf_' + sig, file.getId());
-  props.setProperty('pdfmeta_' + sig, JSON.stringify(meta));
-  return pdfResult_(file, meta, false);
+/** Escaped text in which even a very long "word" can wrap, so it never pushes the page wider. */
+function pdfText_(s) {
+  return htmlEsc_(String(s === undefined || s === null ? '' : s).replace(/\S{40}(?=\S)/g, '$& '));
 }
 
-var PDF_INLINE_MAX = 25 * 1024 * 1024;   // send the PDF itself to the phone up to this size
+/**
+ * One PDF with the entries of the same filters as Accounts, ordered date / vendor / voucher wise.
+ * Every entry with photos gets one page of its own (voucher and bill together); entries without a photo
+ * are listed in a table at the end. A long list is made in parts: ask again with offset = nextOffset
+ * (and listSig, so a list that changed in between is noticed) until nextOffset is null.
+ * The file is saved in Drive → Exports and noted in PDF_Log.
+ */
+function photosPdf_(d, user) {
+  var started = Date.now();
+  var data = accounts_(d, user);
+  if (!data.rows.length) fail_('VALIDATION', 'Nothing in this period.');
+  var offset = Number(d.offset || 0);
+  if (!(offset >= 0) || Math.floor(offset) !== offset) fail_('VALIDATION', 'Wrong part of the PDF. Make it again.');
+  var job = pdfJob_(d, data);
+  if (offset > 0 && d.listSig && String(d.listSig) !== job.listSig) {
+    fail_('VALIDATION', 'Entries were added or changed meanwhile. Make the PDF again from the first part.');
+  }
+  if (offset >= job.rows.length) fail_('VALIDATION', 'There are no more entries for another part.');
+  var sig = job.listSig + '.' + offset;
 
-/** The app shows the PDF itself, so staff without access to the owner's Drive can open it too. */
-function pdfResult_(file, meta, cached) {
-  var out = { url: file.getUrl(), name: file.getName(), photos: meta.photos || 0, skipped: meta.skipped || 0,
-              entries: meta.entries || 0, cached: !!cached };
-  if (file.getSize() <= PDF_INLINE_MAX) out.data = Utilities.base64Encode(file.getBlob().getBytes());
+  // Same list and nothing changed since → hand back the PDF made last time (instant).
+  pdfLogReady_();
+  var hit = pdfReuse_(sig, d.noData);
+  if (hit) return hit;
+
+  // Two taps, or a phone retry, must not make the same PDF twice: the second one waits for the first.
+  var cache = CacheService.getScriptCache(), key = 'pdfmaking_' + sig;
+  while (!pdfClaim_(cache, key)) {
+    while (cache.get(key)) {
+      if (Date.now() - started > PDF_WAIT_MS) fail_('VALIDATION', 'This PDF is already being made. Try again in a minute.');
+      Utilities.sleep(2000);
+    }
+  }
+  try {
+    SpreadsheetApp.flush();
+    forget_('PDF_Log');       // read it again: the other run may have just finished
+    hit = pdfReuse_(sig, d.noData);
+    if (hit) return hit;
+    if (Date.now() - started > PDF_WAIT_THEN_MAKE_MS) fail_('VALIDATION', 'The PDF could not be made this time. Try again.');
+    return pdfMake_(job, offset, sig, started, user, d.noData);
+  } finally {
+    cache.remove(key);
+  }
+}
+
+/** Marks this PDF as being made. False = another run is making it. Holds the script lock for a moment only. */
+function pdfClaim_(cache, key) {
+  var lock = LockService.getScriptLock(), locked = false;
+  try { lock.waitLock(5000); locked = true; } catch (e) { /* busy with saves: the marker alone still catches nearly all */ }
+  try {
+    if (cache.get(key)) return false;
+    cache.put(key, '1', 370);   // a run that was killed frees it by itself
+    return true;
+  } finally {
+    if (locked) lock.releaseLock();
+  }
+}
+
+/** Everything about the whole list that does not depend on the part: order, names, signature. */
+function pdfJob_(d, data) {
+  var group = { date: 1, vendor: 1, voucher: 1 }[String(d.group)] ? String(d.group) : 'date';
+  var filters = { type: String(d.type || 'all'), status: String(d.status || 'all'), vendor: clean_(d.vendor), q: clean_(d.q), group: group };
+  var rows = data.rows.slice();
+  function by(a, b, keys) {
+    for (var i = 0; i < keys.length; i++) if (a[keys[i]] !== b[keys[i]]) return a[keys[i]] < b[keys[i]] ? -1 : 1;
+    return 0;
+  }
+  var order = { date: ['date', 'id'], vendor: ['vendor', 'date', 'id'], voucher: ['id'] }[group];
+  rows.sort(function (a, b) { return by(a, b, order); });
+
+  var known = {};
+  readAll_('Outlets').forEach(function (o) { known[String(o.Outlet_ID)] = o; });
+  var names = {}, ids = [];
+  rows.forEach(function (r) {
+    if (names[r.outletId]) return;
+    names[r.outletId] = String((known[r.outletId] || {}).Outlet_Name || r.outlet || r.outletId);
+    ids.push(r.outletId);
+  });
+  ids.sort(function (a, b) { return names[a] < names[b] ? -1 : 1; });
+  var title = ids.length <= 3 ? ids.map(function (id) { return names[id]; }).join(', ') : 'All outlets';
+  var code = ids.length === 1 ? String((known[ids[0]] || {}).Outlet_Code || '') : '';
+  var hashes = rows.map(pdfRowHash_);
+  var listSig = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, JSON.stringify([PDF_LAYOUT, clean_(d.outletId) || 'ALL',
+    data.from, data.to, filters, title, code, ids.map(function (id) { return names[id]; }),
+    rows.map(function (r, i) { return [r.id, hashes[i]]; })]), Utilities.Charset.UTF_8)
+    .map(function (b) { return ('0' + (b & 255).toString(16)).slice(-2); }).join('');
+  return { rows: rows, hashes: hashes, filters: filters, from: data.from, to: data.to, total: data.total,
+           outletIds: ids, names: names, title: title, code: code, listSig: listSig };
+}
+
+/** Collects the photos of one part, makes the PDF, saves it in Drive and writes PDF_Log. */
+function pdfMake_(job, offset, sig, started, user, noData) {
+  var rows = job.rows, n = rows.length;
+  // Where this part ends going by the number of photos and entries (an entry is never split) …
+  var end = offset, count = 0;
+  while (end < n) {
+    var c = pdfUrls_(rows[end]).length;
+    if (end > offset && (count + c > PDF_MAX_PHOTOS || end - offset >= PDF_MAX_ENTRIES)) break;
+    count += c;
+    end++;
+  }
+  end = pdfCut_(job, offset, end);
+  // … or sooner, when the photos turn out big or Drive is slow.
+  var got = [], bytes = 0, i;
+  for (i = offset; i < end; i++) {
+    if (i > offset && Date.now() - started > PDF_COLLECT_MS) break;
+    var pics = pdfUrls_(rows[i]).map(pdfPhoto_), size = 0;
+    pics.forEach(function (p) { size += p.size || 0; });
+    if (i > offset && bytes + size > PDF_MAX_BYTES) break;
+    bytes += size;
+    got.push(pics);
+  }
+  if (i < end) end = pdfCut_(job, offset, i);
+  got = got.slice(0, end - offset);
+
+  var run = { outlets: job.outletIds, entries: end - offset, photos: 0, failed: 0, skipped: 0, offset: offset,
+              next: end < n ? end : null, total: n, from: '', to: '', part: pdfPartNo_(job.listSig, offset) };
+  var perOutlet = {};
+  for (i = offset; i < end; i++) {
+    var r = rows[i], o = perOutlet[r.outletId] = perOutlet[r.outletId] || { entries: 0, photos: 0 };
+    o.entries++;
+    got[i - offset].forEach(function (p) {
+      if (p.data) { run.photos++; o.photos++; }
+      if (p.failed) run.failed++;
+    });
+    if (!run.from || r.date < run.from) run.from = r.date;
+    if (r.date > run.to) run.to = r.date;
+  }
+  for (i = end; i < n; i++) run.skipped += pdfUrls_(rows[i]).length;
+  // App versions that do not know about parts show "N left out": it must not be 0 while entries are missing.
+  if (run.next !== null && !run.skipped) run.skipped = n - end;
+
+  var html = pdfHtml_(job, run, got);
+  var file = subFolder_(rootPhotoFolder_(), 'Exports')
+    .createFile(Utilities.newBlob(html, 'text/html', 'photos.html').getAs('application/pdf').setName(pdfName_(job, run)));
+
+  var pdfId = 'PDF-' + fmtDate_(new Date()).replace(/-/g, '') + '-' + randomString_(8);
+  var days = pdfDayMarks_(job, offset, end);
+  var filters = {};
+  Object.keys(job.filters).forEach(function (k) { filters[k] = job.filters[k]; });
+  filters.run = run;   // what a later openPdf / reuse has to answer
+  job.outletIds.forEach(function (id) {
+    if (!perOutlet[id]) return;
+    appendObj_('PDF_Log', { PDF_ID: pdfId, Created_At: nowStamp_(), Created_By: String(user.Name) + ' (' + user.Username + ')',
+      Outlet_ID: id, Outlet_Name: job.names[id], From: run.from, To: run.to, Filters: JSON.stringify(filters),
+      Entries: perOutlet[id].entries, Photos: perOutlet[id].photos, Part: run.part, File_ID: file.getId(), File_Name: file.getName(),
+      Sig: sig, Days: JSON.stringify(days[id]), Status_Skipped: job.filters.status === 'cancelled' ? PDF_SKIP_CANCELLED : '' });
+  });
+  SpreadsheetApp.flush();
+  log_('INFO', 'photosPdf', user.Username, 'Made ' + file.getName() + ' (' + run.photos + ' photos)', file.getUrl());
+  return pdfResult_(file, pdfId, run, job.listSig, false, noData);
+}
+
+/** Ends a date-wise part at the start of a day when it can, so a day is not spread over two parts. */
+function pdfCut_(job, offset, end) {
+  if (end >= job.rows.length || job.filters.group !== 'date') return end;
+  var b = end;
+  while (b > offset && job.rows[b - 1].date === job.rows[end].date) b--;
+  return b > offset ? b : end;
+}
+
+/** The part before this one says which number this one is. */
+function pdfPartNo_(listSig, offset) {
+  if (!offset) return 1;
+  var part = 2;
+  readAll_('PDF_Log').forEach(function (l) {
+    if (String(l.Sig).indexOf(listSig + '.') === 0 && pdfFilters_(l).run.next === offset) part = Number(l.Part) + 1;
+  });
+  return part;
+}
+
+function pdfName_(job, run) {
+  var f = job.filters;
+  var some = f.vendor || f.q || f.type !== 'all' || f.status === 'paid' || f.status === 'unpaid';
+  return (job.title + (job.code ? ' (' + job.code + ')' : '') + ' ' + job.from + ' to ' + job.to +
+    (f.group === 'date' ? '' : ' ' + f.group + ' wise') + (f.status === 'cancelled' ? ' CANCELLED' : some ? ' filtered' : '') +
+    (run.offset || run.next !== null ? ' part ' + run.part : '')).replace(/[\\\/:*?"<>|\r\n]+/g, '-') + '.pdf';
+}
+
+/** The app shows the PDF itself, so staff without access to the owner's Drive can open it too. noData: only made, not shown now. */
+function pdfResult_(file, pdfId, run, listSig, cached, noData) {
+  var out = { id: pdfId, url: file.getUrl(), name: file.getName(), photos: run.photos, skipped: run.skipped, failed: run.failed,
+              entries: run.entries, cached: !!cached, part: run.part, offset: run.offset, nextOffset: run.next,
+              totalEntries: run.total, from: run.from, to: run.to, listSig: listSig };
+  if (!noData && file.getSize() <= PDF_INLINE_MAX) out.data = Utilities.base64Encode(file.getBlob().getBytes());
   return out;
+}
+
+// ── photos and page layout ──
+
+/** The photo slots of an entry that are filled: [label, url]. */
+function pdfUrls_(r) {
+  return [['Voucher', r.voucherUrl], ['Bill', r.billUrl]].filter(function (p) { return !!p[1]; });
+}
+
+/** Reads one photo. → { label, url, data?, mime?, dim?, size?, failed? } (no data = cannot be printed, see pdfPageHtml_) */
+function pdfPhoto_(p) {
+  var out = { label: p[0], url: p[1] };
+  var id = driveIdFromUrl_(p[1]);
+  for (var tries = 0; id && tries < 2; tries++) {
+    try {
+      var blob = DriveApp.getFileById(id).getBlob();
+      var mime = String(blob.getContentType());
+      if (!/^image\/(jpeg|png|gif)$/.test(mime)) { out.mime = mime; return out; }
+      var bytes = blob.getBytes();
+      out.dim = imageSize_(bytes);
+      out.size = bytes.length;
+      out.data = Utilities.base64Encode(bytes);
+      out.mime = mime;
+      return out;
+    } catch (e) {
+      if (tries === 0) Utilities.sleep(500);   // Drive hiccups are common; a missing file fails again at once
+    }
+  }
+  out.failed = true;
+  return out;
+}
+
+/** Pixel size of a JPEG or PNG, from its header only. Apps Script bytes are signed (-128…127). null = unknown. */
+function imageSize_(bytes) {
+  function u8(i) { return bytes[i] & 255; }
+  function u16(i) { return u8(i) * 256 + u8(i + 1); }
+  function size(w, h) { return w > 0 && h > 0 ? { w: w, h: h } : null; }
+  var n = bytes.length;
+  if (n > 24 && u8(0) === 0x89 && u8(1) === 0x50 && u8(2) === 0x4E && u8(3) === 0x47) {
+    return size(u16(16) * 65536 + u16(18), u16(20) * 65536 + u16(22));
+  }
+  if (n < 4 || u8(0) !== 0xFF || u8(1) !== 0xD8) return null;
+  var i = 2;
+  while (i + 9 < n) {
+    if (u8(i) !== 0xFF) return null;
+    var m = u8(i + 1);
+    if (m === 0xFF) { i++; continue; }                                            // padding
+    if (m === 0x01 || (m >= 0xD0 && m <= 0xD7)) { i += 2; continue; }             // markers without a length
+    if (m === 0xD9 || m === 0xDA) return null;                                    // the picture data starts: no size found
+    if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) return size(u16(i + 7), u16(i + 5));
+    var len = u16(i + 2);
+    if (len < 2) return null;
+    i += 2 + len;
+  }
+  return null;
+}
+
+/** Largest size with the same shape inside maxW x maxH (small pictures grow to at most double). */
+function pdfFit_(dim, maxW, maxH) {
+  var d = dim || { w: 1000, h: 2000 };   // unknown size: treated as a tall one, so it cannot run off the page
+  var s = Math.min(maxW / d.w, maxH / d.h, 2);
+  return { w: Math.max(1, Math.floor(d.w * s)), h: Math.max(1, Math.floor(d.h * s)), known: !!dim };
+}
+
+/** Sizes for one or two photos in a box: side by side or one above the other, whichever prints them larger. */
+function pdfArrange_(dims, boxW, boxH) {
+  function area(a) { return a.reduce(function (t, s) { return t + s.w * s.h; }, 0); }
+  function fit(w, h) { return dims.map(function (d) { return pdfFit_(d, Math.floor(w), Math.floor(h)); }); }
+  if (dims.length < 2) return { side: false, sizes: fit(boxW, boxH - PDF_CAPTION_H) };
+  var side = fit((boxW - 16) / 2, boxH - PDF_CAPTION_H), stack = fit(boxW, boxH / 2 - PDF_CAPTION_H);
+  // One above the other: height the flatter photo does not need goes to the other one.
+  var flat = stack[0].h <= stack[1].h ? 0 : 1;
+  stack[1 - flat] = pdfFit_(dims[1 - flat], boxW, boxH - 2 * PDF_CAPTION_H - stack[flat].h);
+  return area(side) >= area(stack) ? { side: true, sizes: side } : { side: false, sizes: stack };
+}
+
+/** How many lines a text takes at most, for the height set aside for an entry's header. */
+function pdfLines_(s, perLine) { return Math.max(1, Math.ceil(String(s).length / perLine)); }
+
+function pdfMoney_(n) { return '₹' + Number(n).toFixed(2); }
+
+/** One entry on one page: header, then its photos. topH = height of the title block above it (first page only, else 0). */
+function pdfPageHtml_(job, r, pics, topH) {
+  var name = job.names[r.outletId];
+  var showName = !(topH && job.outletIds.length === 1);   // the title just above already says it
+  var line1 = [r.date, r.kind + ' ' + r.id].concat(r.booklet ? ['Booklet no. ' + r.booklet] : []).join(' · ');
+  var line2 = [r.vendor, r.category, r.status].concat(r.ref ? ['Ref ' + r.ref] : []).filter(String).join(' · ');
+  var used = 16 + (showName ? 22 * pdfLines_(name, 55) : 0) + 20 * pdfLines_(line1, 60) + 17 * pdfLines_(line2, 80) +
+    (r.description ? 17 * pdfLines_(r.description, 80) : 0) + topH;
+  var html = '<table class="hd" width="100%" cellspacing="0" cellpadding="0"><tr><td>' +
+    (showName ? '<div class="outlet">' + pdfText_(name) + '</div>' : '') + '<div class="no">' + pdfText_(line1) + '</div></td>' +
+    '<td width="120" align="right" valign="bottom" class="amt">' + pdfMoney_(r.amount) + '</td></tr></table>' +
+    '<div class="sub">' + pdfText_(line2) + '</div>' + (r.description ? '<div class="sub">' + pdfText_(r.description) + '</div>' : '');
+  pics.forEach(function (p) {
+    if (p.data) return;
+    used += 36;
+    html += '<div class="note"><b>' + p.label + '</b> — ' + (p.failed ? 'the photo could not be opened. Link: ' :
+      p.mime === 'application/pdf' ? 'this is a PDF file. Open it here: ' : 'this kind of file cannot be printed. Open it here: ') +
+      '<a href="' + htmlEsc_(p.url) + '">' + pdfText_(p.url) + '</a></div>';
+  });
+  var shown = pics.filter(function (p) { return p.data; });
+  if (!shown.length) return html;
+  var a = pdfArrange_(shown.map(function (p) { return p.dim; }), PDF_PAGE_W, PDF_PAGE_H - used);
+  var cells = shown.map(function (p, i) {
+    var s = a.sizes[i];
+    // Attributes and points say the same size, for a converter that understands only one of them.
+    return '<td align="center" valign="top"' + (a.side ? ' width="50%"' : '') + '><div class="cap">' + p.label + '</div>' +
+      '<img width="' + s.w + '"' + (s.known ? ' height="' + s.h + '"' : '') + ' style="width:' + s.w * 0.75 + 'pt' +
+      (s.known ? ';height:' + s.h * 0.75 + 'pt' : '') + '" src="data:' + p.mime + ';base64,' + p.data + '"></td>';
+  });
+  return html + '<table class="pics" width="100%" cellspacing="0" cellpadding="0"><tr>' + cells.join(a.side ? '' : '</tr><tr>') + '</tr></table>';
+}
+
+/** Entries without any photo, in one compact table. */
+function pdfNoPhotoHtml_(job, list) {
+  var many = job.outletIds.length > 1;
+  return '<div class="outlet">' + (many ? '' : pdfText_(job.title) + ' — ') + 'No photo attached (' + list.length + ')</div>' +
+    '<table class="list" width="100%" cellspacing="0" cellpadding="4"><tr><th>Date</th><th>Entry</th>' + (many ? '<th>Outlet</th>' : '') +
+    '<th>Vendor / details</th><th align="right">Amount</th></tr>' +
+    list.map(function (r) {
+      return '<tr><td nowrap>' + htmlEsc_(r.date) + '</td><td nowrap>' + pdfText_(r.id) + (r.booklet ? '<br>Booklet no. ' + pdfText_(r.booklet) : '') + '</td>' +
+        (many ? '<td>' + pdfText_(job.names[r.outletId]) + '</td>' : '') +
+        '<td>' + pdfText_([r.vendor, r.category, r.status, r.ref ? 'Ref ' + r.ref : '', r.description].filter(String).join(' · ')) +
+        '</td><td align="right">' + pdfMoney_(r.amount) + '</td></tr>';
+    }).join('') + '</table>';
+}
+
+/** The whole document. Plain tables and fixed sizes only: Google's converter knows little CSS. */
+function pdfHtml_(job, run, got) {
+  var rows = job.rows.slice(run.offset, run.offset + run.entries);
+  var several = run.offset > 0 || run.next !== null;
+  var partTotal = 0;
+  rows.forEach(function (r) { partTotal += r.amount; });
+  var f = job.filters;
+  var what = [job.from + ' to ' + job.to, { date: 'Date wise', vendor: 'Vendor wise', voucher: 'Voucher wise' }[f.group],
+    { all: '', vouchers: 'Vouchers only', bills: 'Bills only' }[f.type], { all: '', paid: 'Paid only', unpaid: 'Unpaid only', cancelled: 'CANCELLED entries' }[f.status],
+    f.vendor ? 'Vendor: ' + f.vendor.slice(0, 40) : '', f.q ? 'Search: ' + f.q.slice(0, 40) : ''].filter(function (s) { return !!s; }).join(' · ');
+  var sum = several ? 'Part ' + run.part + ': entries ' + (run.offset + 1) + '–' + (run.offset + run.entries) + ' of ' + run.total + ', ' + pdfMoney_(partTotal) +
+      ' · All entries ' + pdfMoney_(job.total) + (run.next !== null ? ' · Continues in part ' + (run.part + 1) : '')
+    : run.total + (run.total === 1 ? ' entry' : ' entries') + ' · Total ' + pdfMoney_(job.total);
+  var top = '<div class="title">' + pdfText_(job.title) + '</div><div class="top">' + pdfText_(what) + '<br>' + pdfText_(sum) + '</div>';
+  var topH = 8 + 22 * pdfLines_(job.title, 50) + 15 * (pdfLines_(what, 80) + pdfLines_(sum, 80));
+  var blocks = [], none = [];
+  rows.forEach(function (r, i) {
+    if (got[i].length) blocks.push(pdfPageHtml_(job, r, got[i], blocks.length ? 0 : topH));
+    else none.push(r);
+  });
+  if (none.length) blocks.push(pdfNoPhotoHtml_(job, none));
+  return '<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + htmlEsc_(job.title) + '</title><style>' +
+    'body{font-family:Arial,sans-serif;font-size:11px;line-height:15px;color:#0f172a;margin:0}td,th{font-size:11px;line-height:15px}' +
+    '.title{font-size:17px;line-height:22px;font-weight:bold}.top{color:#475569;padding-bottom:6px}' +
+    '.outlet{font-size:15px;line-height:21px;font-weight:bold}.no{font-size:12px;line-height:18px;font-weight:bold}' +
+    '.amt{font-size:14px;line-height:18px;font-weight:bold}.hd{border-top:2px solid #0f172a}.sub{color:#334155}' +
+    '.note{color:#b45309;padding-top:4px}.cap{font-weight:bold;padding-top:5px;padding-bottom:3px}' +
+    '.list th{text-align:left;border-bottom:1px solid #0f172a}.list td{border-bottom:1px solid #cbd5e1;vertical-align:top}' +
+    '</style></head><body>' +
+    blocks.map(function (b, i) { return '<div' + (i ? ' style="page-break-before:always"' : '') + '>' + (i ? '' : top) + b + '</div>'; }).join('') +
+    '</body></html>';
+}
+
+// ── PDF_Log: which PDFs exist and which days they cover ──
+
+/**
+ * PDF_Log.Days, per outlet: { "2026-12-05": mark }. Every entry has a 7-character hash of what the PDF
+ * prints about it; a day's hash is made from the hashes of its entries. The mark is
+ *   "<day hash>"                      the whole day (as it was in the list) is in this PDF
+ *   "<day hash>|<hash><hash>…"        only these entries of it: the rest is in the other parts of the same
+ *                                     list (same Sig up to the dot). Once the parts give the day hash, the day is complete.
+ */
+function pdfDayMarks_(job, offset, end) {
+  var all = {}, here = {};
+  job.rows.forEach(function (r, i) {
+    var k = r.outletId + '|' + r.date;
+    (all[k] = all[k] || []).push(job.hashes[i]);
+    if (i >= offset && i < end) (here[k] = here[k] || []).push(job.hashes[i]);
+  });
+  var out = {};
+  Object.keys(here).forEach(function (k) {
+    var at = k.lastIndexOf('|'), id = k.slice(0, at);
+    var o = out[id] = out[id] || {};
+    o[k.slice(at + 1)] = pdfDayHash_(all[k]) + (here[k].length < all[k].length ? '|' + here[k].join('') : '');
+  });
+  return out;
+}
+
+function pdfRowHash_(r) {
+  return textHash_(JSON.stringify([r.id, r.date, r.booklet, r.vendor, r.category, r.description, r.ref, r.amount, r.status,
+    r.voucherUrl, r.billUrl])).slice(-7);
+}
+function pdfDayHash_(hashes) { return textHash_(hashes.slice().sort().join('')); }
+
+/** Short text fingerprint, always 11 characters (cyrb53). Not for secrets; much quicker than a digest call per entry. */
+function textHash_(s) {
+  var h1 = 0xdeadbeef, h2 = 0x41c6ce57;
+  for (var i = 0; i < s.length; i++) {
+    var c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 2654435761);
+    h2 = Math.imul(h2 ^ c, 1597334677);
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+  return ('0000000000' + (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36)).slice(-11);
+}
+
+/** Makes the PDF_Log sheet the first time it is needed (no need to run setup() again). */
+function pdfLogReady_() {
+  if (db_().getSheetByName('PDF_Log')) return;
+  var lock = lock_();
+  try {
+    if (!db_().getSheetByName('PDF_Log')) ensureSheet_(db_(), 'PDF_Log');
+  } finally {
+    unlock_(lock);
+  }
+}
+
+function pdfFilters_(rec) {
+  var f = {};
+  try { f = JSON.parse(String(rec.Filters || '{}')); } catch (e) { /* edited by hand */ }
+  f.run = f.run || {};
+  return f;
+}
+
+/** The Drive file of a PDF_Log row, or null when it was deleted (then the PDF stops counting for its days). */
+function pdfFile_(rec) {
+  try {
+    var file = DriveApp.getFileById(String(rec.File_ID));
+    if (!file.isTrashed()) return file;
+  } catch (e) {
+    // Drive having a bad moment is not a deleted file.
+    if (/service error|server error|try again|timed? ?out|too many|rate limit|quota/i.test(String(e && e.message || e))) throw e;
+  }
+  readAll_('PDF_Log').forEach(function (l) {
+    if (String(l.PDF_ID) === String(rec.PDF_ID) && String(l.Status_Skipped) !== PDF_SKIP_DELETED) {
+      updateRow_('PDF_Log', l._row, { Status_Skipped: PDF_SKIP_DELETED });
+    }
+  });
+  return null;
+}
+
+/** The PDF already made for exactly this list and part, or null. */
+function pdfReuse_(sig, noData) {
+  var recs = readAll_('PDF_Log').filter(function (l) { return String(l.Sig) === sig && String(l.Status_Skipped) !== PDF_SKIP_DELETED; });
+  var seen = {};
+  for (var i = recs.length - 1; i >= 0; i--) {
+    var rec = recs[i], run = pdfFilters_(rec).run;
+    if (seen[rec.PDF_ID]) continue;
+    seen[rec.PDF_ID] = true;
+    // A photo could not be opened then: good enough for a double tap, but later it is worth trying again.
+    if (run.failed && Date.now() - new Date(String(rec.Created_At).replace(' ', 'T') + '+05:30').getTime() > 10 * 60 * 1000) continue;
+    var file = pdfFile_(rec);
+    if (file) return pdfResult_(file, String(rec.PDF_ID), run, sig.split('.')[0], true, noData);
+  }
+  return null;
+}
+
+function pdfCanOpen_(user, run) {
+  return !!(run.outlets && run.outlets.length) && run.outlets.every(function (id) { return canAccessOutlet_(user, id); });
+}
+
+/** Opens a PDF made earlier, for users who may see every outlet in it. */
+function openPdf_(d, user) {
+  pdfLogReady_();
+  var id = clean_(d.id);
+  var rec = readAll_('PDF_Log').filter(function (l) { return id && String(l.PDF_ID) === id; })[0];
+  if (!rec) fail_('VALIDATION', 'This PDF was not found. Refresh and try again.');
+  var run = pdfFilters_(rec).run;
+  if (!pdfCanOpen_(user, run)) fail_('FORBIDDEN', 'This PDF also has outlets you do not have access to. Make a PDF for your own outlet.');
+  var file = pdfFile_(rec);
+  if (!file) fail_('VALIDATION', 'This PDF was deleted from Drive. Make it again.');
+  return pdfResult_(file, id, run, String(rec.Sig).split('.')[0], true);
+}
+
+/**
+ * For one outlet and month: every day that has entries, and whether a PDF of it exists.
+ *   made     a PDF (or the parts of one together) has exactly today's version of all entries of the day
+ *   changed  the day was complete in a PDF, but an entry was added, corrected, paid or cancelled since
+ *   partial  only some of its entries were ever put in a PDF (a filter was on, or a part is missing)
+ *   none     never
+ */
+function pdfDays_(d, user) {
+  var outlet = requireOutletForRead_(user, clean_(d.outletId));
+  var outletId = String(outlet.Outlet_ID), month = monthOf_(d.month);
+  pdfLogReady_();
+  var today = fmtDate_(new Date());
+  var last = month + '-' + ('0' + new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5, 7)), 0)).getUTCDate()).slice(-2);
+  var rows = month > today.slice(0, 7) ? [] : accounts_({ outletId: outletId, from: month + '-01', to: last < today ? last : today }, user).rows;
+
+  var days = {};
+  rows.forEach(function (r) {
+    var x = days[r.date] = days[r.date] || { date: r.date, entries: 0, photos: 0, missing: 0, amount: 0, state: 'none', pdfId: '', hashes: [] };
+    var c = pdfUrls_(r).length;
+    x.entries++;
+    x.photos += c;
+    if (!c) x.missing++;
+    x.amount = round2_(x.amount + r.amount);
+    x.hashes.push(pdfRowHash_(r));
+  });
+
+  // Parts of the same list are looked at together.
+  var lists = {}, pdfs = [];
+  readAll_('PDF_Log').forEach(function (l) {
+    if (String(l.Outlet_ID) !== outletId || String(l.Status_Skipped) === PDF_SKIP_DELETED) return;
+    if (String(l.Days).indexOf('"' + month + '-') === -1) return;
+    var marks;
+    try { marks = JSON.parse(String(l.Days)); } catch (e) { return; }
+    var f = pdfFilters_(l), run = f.run, open = pdfCanOpen_(user, run);
+    delete f.run;
+    pdfs.push({ id: String(l.PDF_ID), list: String(l.Sig).split('.')[0], createdAt: String(l.Created_At).replace(' ', 'T') + '+05:30', by: String(l.Created_By), from: String(l.From), to: String(l.To),
+      filters: f, entries: Number(l.Entries) || 0, photos: Number(l.Photos) || 0, part: Number(l.Part) || 1, name: String(l.File_Name), canOpen: open });
+    if (String(l.Status_Skipped)) return;
+    var key = String(l.Sig).split('.')[0];
+    var list = lists[key] = lists[key] || { whole: f.type === 'all' && f.status === 'all' && !f.vendor && !f.q, days: {} };
+    Object.keys(marks).forEach(function (date) {
+      var m = String(marks[date]).split('|');
+      var x = list.days[date] = list.days[date] || { hash: m[0], got: {}, complete: false, pdfId: '' };
+      if (m.length === 1) x.complete = true;
+      else {
+        (m[1].match(/.{7}/g) || []).forEach(function (h) { x.got[h] = true; });
+        if (pdfDayHash_(Object.keys(x.got)) === x.hash) x.complete = true;
+      }
+      if (open) x.pdfId = String(l.PDF_ID);
+    });
+  });
+  var rank = { none: 0, partial: 1, changed: 2, made: 3 };
+  Object.keys(days).forEach(function (date) {
+    var day = days[date], now = pdfDayHash_(day.hashes);
+    delete day.hashes;
+    Object.keys(lists).forEach(function (key) {
+      var x = lists[key].days[date];
+      if (!x) return;
+      var state = !x.complete ? 'partial' : x.hash === now ? 'made' : lists[key].whole ? 'changed' : 'partial';
+      if (rank[state] < rank[day.state]) return;
+      if (x.pdfId || state !== day.state) day.pdfId = x.pdfId;
+      day.state = state;
+    });
+  });
+  return { outletId: outletId, outletName: String(outlet.Outlet_Name), month: month,
+           days: Object.keys(days).sort().map(function (k) { return days[k]; }), pdfs: pdfs.reverse() };
 }
 
 // ───────────────────────── edit an entry (manager / admin) ─────────────────────────
@@ -1022,10 +1703,8 @@ function editTarget_(d, user) {
 function cancelRecord_(d, user) {
   var reason = clean_(d.reason).slice(0, 200);
   if (!reason) fail_('VALIDATION', 'Write why it is being cancelled (e.g. "entered twice").');
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+  var lock = lock_();
   try {
-    SpreadsheetApp.flush();
     var t = editTarget_(d, user);
     if (t.cancelled) return { id: t.id, already: true, cancelled: t.cancelled };
     var mark = nowStamp_() + ' by ' + user.Username + ' — ' + reason;
@@ -1034,7 +1713,7 @@ function cancelRecord_(d, user) {
     log_('CANCEL', 'cancelRecord', user.Username, 'Cancelled ' + t.id + ' — ' + reason, JSON.stringify(publicRecord_(t.rec)));
     return { id: t.id, already: false, cancelled: mark };
   } finally {
-    lock.releaseLock();
+    unlock_(lock);
   }
 }
 
@@ -1050,10 +1729,8 @@ function editRecord_(d, user) {
   var spec = EDIT_FIELDS[String(d.kind)] || {};
   var reason = clean_(d.reason).slice(0, 200);
   if (!reason) fail_('VALIDATION', 'Write why it is being corrected (e.g. "wrong amount").');
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+  var lock = lock_();
   try {
-    SpreadsheetApp.flush();
     var t = editTarget_(d, user);
     if (t.cancelled) fail_('VALIDATION', t.id + ' is cancelled and cannot be corrected.');
     var rec = t.rec, patch = {}, diff = [];
@@ -1093,7 +1770,7 @@ function editRecord_(d, user) {
     log_('EDIT', 'editRecord', user.Username, 'Corrected ' + t.id + ' — ' + reason, diff.join(' | '));
     return { id: t.id, changed: true, changes: diff };
   } finally {
-    lock.releaseLock();
+    unlock_(lock);
   }
 }
 
@@ -1114,6 +1791,65 @@ function history_(d, user) {
   return { since: since, vouchers: pick('Vouchers'), dueBills: dueAll, dailyCash: pick('Daily_Cash') };
 }
 
+/**
+ * Home screen summary for one outlet. The month, imprest and banking figures come from imprestLedger_,
+ * so they are always the ones on the Imprest screen. "dueBills" = credit bills dated in the period, paid
+ * since or not; "due" = everything still unpaid, of any date.
+ */
+function dashboard_(d, user) {
+  var outlet = requireOutletForRead_(user, d.outletId);
+  var id = String(outlet.Outlet_ID);
+  var now = Date.now(), today = fmtDate_(new Date(now)), yesterday = fmtDate_(new Date(now - 86400000));
+  var month = today.slice(0, 7);
+  var data = imprestData_();
+  var L = imprestLedger_(outlet, month, data);
+  function mine(r) { return String(r.Outlet_ID) === id; }
+  function on(date) { return function (r) { return String(r.Date) === date; }; }
+  function thisMonth(r) { return String(r.Date).slice(0, 7) === month; }
+  function sum(rows) { return round2_(rows.reduce(function (s, r) { return s + (Number(r.Amount_INR) || 0); }, 0)); }
+  var vouchers = data.vouchers.filter(mine), dues = data.dues.filter(mine), daily = data.daily.filter(mine);
+  var monthVouchers = L.lines.filter(function (l) { return l.src === 'voucher'; });
+  var monthDues = dues.filter(thisMonth);
+  var unpaid = dues.filter(function (b) { return b.Status === 'DUE'; });
+  var week = [];
+  for (var i = 6; i >= 0; i--) {
+    var date = fmtDate_(new Date(now - i * 86400000));
+    week.push({ date: date, amount: sum(vouchers.filter(on(date))) });
+  }
+  var banks = L.banking.opening || L.banking.days.length || daily.length;     // false: this cafe never used the banking sheet
+  return {
+    outletId: id, date: today,
+    today: { vouchers: vouchers.filter(on(today)).length, vouchersAmt: sum(vouchers.filter(on(today))),
+             dueBills: dues.filter(on(today)).length, dueAmt: sum(dues.filter(on(today))), dailyCash: daily.some(on(today)) },
+    yesterday: { dailyCash: daily.some(on(yesterday)) },
+    month: { label: L.monthLabel, vouchers: monthVouchers.length,
+             vouchersAmt: round2_(monthVouchers.reduce(function (s, l) { return s + l.amount; }, 0)),
+             dueBills: monthDues.length, dueAmt: sum(monthDues) },
+    due: { count: unpaid.length, amount: sum(unpaid), oldest: unpaid.map(function (b) { return String(b.Date); }).sort()[0] || '' },
+    imprest: L.expenseFrom === 'SALES_CASH' ? null : { amount: L.imprestAmount, balance: L.closing, toReimburse: L.toReimburse },
+    banking: banks ? { due: L.banking.closing } : null,
+    missingPhotos: vouchers.filter(function (v) { return thisMonth(v) && !String(v.Voucher_Photo_URL || ''); }).length +
+                   monthDues.filter(function (b) { return !String(b.Bill_Photo_URL || ''); }).length,
+    week: week,
+    pdf: dashboardPdf_(id, month, today, user)
+  };
+}
+
+/** Days of this month (before today) whose photo PDF is still to be made. null when that cannot be told. */
+function dashboardPdf_(outletId, month, today, user) {
+  if (typeof pdfDays_ !== 'function') return null;
+  try {
+    var p = pdfDays_({ outletId: outletId, month: month }, user);
+    return {
+      pendingDays: p.days.filter(function (x) { return String(x.date) < today && x.state !== 'made'; }).length,
+      lastMade: (p.pdfs || []).map(function (x) { return String(x.createdAt || ''); }).sort().pop() || ''
+    };
+  } catch (e) {
+    log_('WARN', 'dashboard', user.Username, 'PDF status not available: ' + (e && e.message || e), '');
+    return null;
+  }
+}
+
 function requireOutletForRead_(user, outletId) {
   var outlet = readAll_('Outlets').filter(function (o) { return String(o.Outlet_ID) === String(outletId); })[0];
   if (!outlet) fail_('VALIDATION', 'Outlet not found.');
@@ -1122,8 +1858,7 @@ function requireOutletForRead_(user, outletId) {
 }
 
 function markDuePaid_(d, user) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+  var lock = lock_();
   try {
     var bill = readAll_('Due_Bills').filter(function (b) { return String(b.Bill_ID) === String(d.billId); })[0];
     if (!bill) fail_('VALIDATION', 'Bill not found.');
@@ -1140,7 +1875,7 @@ function markDuePaid_(d, user) {
     log_('INFO', 'markDuePaid', user.Username, 'Paid ' + bill.Bill_ID + (payMode ? ' by ' + payMode : ''), '');
     return { id: bill.Bill_ID, alreadyPaid: false };
   } finally {
-    lock.releaseLock();
+    unlock_(lock);
   }
 }
 
@@ -1157,8 +1892,7 @@ function addListValue_(d, user) {
   if (!value) fail_('VALIDATION', 'Enter a name.');
   var outletId = clean_(d.outletId);
   if (outletId && !canAccessOutlet_(user, outletId)) fail_('FORBIDDEN', 'No access to this outlet.');
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+  var lock = lock_();
   try {
     var exists = readAll_('Lists').filter(function (l) {
       return l.Type === type && String(l.Value).toLowerCase() === value.toLowerCase() && String(l.Outlet_ID || '') === outletId;
@@ -1169,21 +1903,26 @@ function addListValue_(d, user) {
       appendObj_('Lists', { Type: type, Value: value, Outlet_ID: outletId, Active: 'TRUE' });
     }
   } finally {
-    lock.releaseLock();
+    unlock_(lock);
   }
-  return bootstrap_({}, user).lists;
+  return lists_(user);
 }
 
 /** Admin: set Active on/off for a list value. */
 function saveList_(d, user) {
   var type = String(d.type || '');
   if (LIST_TYPES.indexOf(type) === -1) fail_('VALIDATION', 'Unknown list.');
-  var row = readAll_('Lists').filter(function (l) {
-    return l.Type === type && String(l.Value) === String(d.value) && String(l.Outlet_ID || '') === String(d.outletId || '');
-  })[0];
-  if (!row) fail_('VALIDATION', 'Value not found.');
-  updateRow_('Lists', row._row, { Active: d.active ? 'TRUE' : 'FALSE' });
-  return bootstrap_({}, user).lists;
+  var lock = lock_();
+  try {
+    var row = readAll_('Lists').filter(function (l) {
+      return l.Type === type && String(l.Value) === String(d.value) && String(l.Outlet_ID || '') === String(d.outletId || '');
+    })[0];
+    if (!row) fail_('VALIDATION', 'Value not found.');
+    updateRow_('Lists', row._row, { Active: d.active ? 'TRUE' : 'FALSE' });
+  } finally {
+    unlock_(lock);
+  }
+  return lists_(user);
 }
 
 function saveOutlet_(d, user) {
@@ -1191,8 +1930,7 @@ function saveOutlet_(d, user) {
   var code = clean_(d.code).toUpperCase();
   if (!name) fail_('VALIDATION', 'Outlet name is required.');
   if (!/^[A-Z0-9]{2,6}$/.test(code)) fail_('VALIDATION', 'Outlet code must be 2–6 letters/numbers, e.g. VJN.');
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+  var lock = lock_();
   try {
     var all = readAll_('Outlets');
     var clash = all.filter(function (o) { return String(o.Outlet_Code) === code && String(o.Outlet_ID) !== String(d.id || ''); })[0];
@@ -1241,7 +1979,7 @@ function saveOutlet_(d, user) {
       appendObj_('Outlets', fields);
     }
   } finally {
-    lock.releaseLock();
+    unlock_(lock);
   }
   log_('INFO', 'saveOutlet', user.Username, (d.id ? 'Updated ' : 'Created ') + code, '');
   return bootstrap_({}, user);
@@ -1266,8 +2004,7 @@ function saveUser_(d, user) {
   var email = checkEmail_(d.email);
   var freq = checkFrequency_(d.reportFrequency);
 
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+  var lock = lock_();
   try {
     var all = readAll_('Users');
     var clash = all.filter(function (u) { return String(u.Username).toLowerCase() === username && String(u.User_ID) !== String(d.id || ''); })[0];
@@ -1286,13 +2023,15 @@ function saveUser_(d, user) {
         patch.Pass_Hash = hashPassword_(String(d.password), patch.Salt);
       }
       updateRow_('Users', cur._row, patch);
+      // A new password from the admin also lifts the "too many wrong attempts" lock.
+      if (d.password) CacheService.getScriptCache().remove(failKey_(username));
     } else {
       checkPasswordRules_(d.password);
       createUser_({ Name: clean_(d.name), Username: username, Role: role, Outlet_IDs: outletIds, password: String(d.password),
                     Email: email, Report_Frequency: freq });
     }
   } finally {
-    lock.releaseLock();
+    unlock_(lock);
   }
   log_('INFO', 'saveUser', user.Username, (d.id ? 'Updated ' : 'Created ') + username, '');
   return listUsers_();
@@ -1310,38 +2049,42 @@ function createUser_(u) {
 
 function saveSettings_(d, user) {
   var allowed = ['Notification_Email', 'Company_Name'];
-  var rows = readAll_('Settings');
-  Object.keys(d || {}).forEach(function (k) {
-    if (allowed.indexOf(k) === -1) return;
-    var row = rows.filter(function (r) { return r.Key === k; })[0];
-    if (row) updateRow_('Settings', row._row, { Value: clean_(d[k]) });
-    else appendObj_('Settings', { Key: k, Value: clean_(d[k]) });
-  });
-  return bootstrap_({}, user).settings;
+  if (d.Notification_Email) clean_(d.Notification_Email).split(',').forEach(checkEmail_);   // a wrong one would silence every alert
+  var lock = lock_();
+  try {
+    var rows = readAll_('Settings');
+    Object.keys(d).forEach(function (k) {
+      if (allowed.indexOf(k) === -1) return;
+      var row = rows.filter(function (r) { return r.Key === k; })[0];
+      if (row) updateRow_('Settings', row._row, { Value: clean_(d[k]) });
+      else appendObj_('Settings', { Key: k, Value: clean_(d[k]) });
+    });
+  } finally {
+    unlock_(lock);
+  }
+  return settings_();
 }
 
 function deleteUser_(d, user) {
   if (String(d.id) === String(user.User_ID)) fail_('VALIDATION', 'You cannot delete yourself.');
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+  var lock = lock_();
   try {
     var all = readAll_('Users');
     var target = all.filter(function (u) { return String(u.User_ID) === String(d.id); })[0];
     if (!target) fail_('VALIDATION', 'User not found.');
     var otherAdmins = all.filter(function (u) { return u.Role === 'ADMIN' && isTrue_(u.Active) && String(u.User_ID) !== String(d.id); });
     if (target.Role === 'ADMIN' && otherAdmins.length === 0) fail_('VALIDATION', 'Cannot delete the last admin.');
-    sheet_('Users').deleteRow(target._row);
+    deleteRow_('Users', target._row);
     log_('INFO', 'deleteUser', user.Username, 'Deleted user ' + target.Username, '');
   } finally {
-    lock.releaseLock();
+    unlock_(lock);
   }
   return listUsers_();
 }
 
 /** Deletes an outlet only if nothing was ever saved for it; otherwise asks to switch it off instead. */
 function deleteOutlet_(d, user) {
-  var lock = LockService.getScriptLock();
-  lock.waitLock(30000);
+  var lock = lock_();
   try {
     var outlet = readAll_('Outlets').filter(function (o) { return String(o.Outlet_ID) === String(d.id); })[0];
     if (!outlet) fail_('VALIDATION', 'Outlet not found.');
@@ -1349,7 +2092,7 @@ function deleteOutlet_(d, user) {
       return readAll_(n).some(function (r) { return String(r.Outlet_ID) === String(d.id); });
     });
     if (used) fail_('VALIDATION', outlet.Outlet_Name + ' has saved entries, so it cannot be deleted. Untick "Active" to close it instead — its history stays.');
-    sheet_('Outlets').deleteRow(outlet._row);
+    deleteRow_('Outlets', outlet._row);
     // Remove the outlet from every user's access list.
     readAll_('Users').forEach(function (u) {
       var ids = String(u.Outlet_IDs || '').split(',').filter(function (x) { return x && x !== String(d.id); });
@@ -1357,7 +2100,7 @@ function deleteOutlet_(d, user) {
     });
     log_('INFO', 'deleteOutlet', user.Username, 'Deleted outlet ' + outlet.Outlet_Code, '');
   } finally {
-    lock.releaseLock();
+    unlock_(lock);
   }
   return bootstrap_({}, user);
 }
@@ -1660,6 +2403,7 @@ function writeImprestSheet_(book, L, company) {
   rows.push(pad([]));
   rows.push(pad(['Prepared by', '', '', 'Checked by', '', '', 'Approved by']));
   rows.push(pad(['Generated ' + nowStamp_() + ' by ' + APP_NAME]));
+  growSheet_(sh, rows.length, W);      // one column per expense head: easily more than the 26 of a new tab
 
   // Text first so Sheets never turns dates or "54460" into something else. Column B is text only above the
   // banking sheet (voucher / booklet numbers); in the banking sheet it holds "Cash collected" amounts, which
@@ -1689,13 +2433,28 @@ function writeImprestSheet_(book, L, company) {
   return sh;
 }
 
-/** Rebuilds the register tabs for these outlets and month. Returns { url, sheets }. */
-function buildImprestSheets_(outlets, month, data) {
+/**
+ * Rebuilds the register tabs for these outlets and month. Returns { url, sheets }.
+ * The daily job passes job = { until, failed: [] }: past that time the rest is left for the next run,
+ * and one outlet's error does not stop the others.
+ */
+function buildImprestSheets_(outlets, month, data, job) {
   var book = imprestBook_();
   var company = companyName_();
   var first = null, names = [];
   outlets.forEach(function (o) {
-    var sh = writeImprestSheet_(book, imprestLedger_(o, month, data), company);
+    var sh;
+    if (!job) {
+      sh = writeImprestSheet_(book, imprestLedger_(o, month, data), company);
+    } else {
+      if (Date.now() > job.until) { job.failed.push(o.Outlet_Code + ' ' + month + ': not enough time'); return; }
+      try {
+        sh = writeImprestSheet_(book, imprestLedger_(o, month, data), company);
+      } catch (e) {
+        job.failed.push(o.Outlet_Code + ' ' + month + ': ' + e.message);
+        return;
+      }
+    }
     if (!first) first = sh;
     names.push(sh.getName());
   });
@@ -1724,14 +2483,20 @@ function buildImprestSheet_(d, user) {
  * Runs every morning from the report trigger: keeps this month's register (and last
  * month's, during the first 5 days) up to date for every active outlet.
  */
-function refreshImprestSheets() {
+function refreshImprestSheets(until) {
   var outlets = readAll_('Outlets').filter(function (o) { return isTrue_(o.Active); });
   if (!outlets.length) return null;
   var month = fmtDate_(new Date()).slice(0, 7);
+  var day = Number(fmtDate_(new Date()).slice(8, 10));
+  // A different outlet goes first each day, so if time ever runs out it is not always the same ones that wait.
+  var turn = day % outlets.length;
+  outlets = outlets.slice(turn).concat(outlets.slice(0, turn));
   var data = imprestData_();
-  var res = buildImprestSheets_(outlets, month, data);
-  if (Number(fmtDate_(new Date()).slice(8, 10)) <= 5) buildImprestSheets_(outlets, prevMonth_(month), data);
+  var job = { until: typeof until === 'number' ? until : Date.now() + JOB_BUDGET_MS, failed: [] };
+  var res = buildImprestSheets_(outlets, month, data, job);
+  if (day <= 5) buildImprestSheets_(outlets, prevMonth_(month), data, job);
   log_('INFO', 'imprestSheets', '', 'Imprest registers refreshed for ' + month, res.sheets.join(', '));
+  if (job.failed.length) throw new Error(job.failed.length + ' register(s) not refreshed: ' + job.failed.join('; '));
   return res;
 }
 
@@ -1739,9 +2504,11 @@ function refreshImprestSheets() {
 
 /** Any user can set their own email and how often they want the report. */
 function saveMyReports_(d, user) {
-  updateRow_('Users', user._row, { Email: checkEmail_(d.email), Report_Frequency: checkFrequency_(d.reportFrequency) });
-  var fresh = readAll_('Users').filter(function (u) { return String(u.User_ID) === String(user.User_ID); })[0];
-  return bootstrap_({}, fresh).user;
+  var patch = { Email: checkEmail_(d.email), Report_Frequency: checkFrequency_(d.reportFrequency) };
+  updateUser_(user.User_ID, patch);
+  user.Email = patch.Email;
+  user.Report_Frequency = patch.Report_Frequency;
+  return userInfo_(user);
 }
 
 function checkEmail_(v) {
@@ -1763,12 +2530,30 @@ function installReportTrigger_() {
 
 /** Runs every morning (trigger made by setup). Sends each user the report they asked for. */
 function sendScheduledReports() {
+  var started = Date.now();
+  resetMemo_(true);
   try {
-    refreshImprestSheets();
-  } catch (e) {
-    log_('ERROR', 'imprestSheets', '', 'Imprest sheet refresh failed: ' + e.message, String(e.stack || e));
-    notifyOwner_('imprestSheets', 'Imprest sheet refresh failed: ' + e.message, String(e.stack || e));
+    if (isConfigured_()) ensureSchema_();
+    // The emails go first: they are quick, and a slow register refresh must not use up their time.
+    jobStep_('reports', 'Email reports failed', sendDueReports_);
+    jobStep_('imprestSheets', 'Imprest sheet refresh failed', function () { refreshImprestSheets(started + JOB_BUDGET_MS); });
+    jobStep_('cleanup', 'Daily clean-up failed', function () { trimLogs_(); trimPdfKeys_(); });
+  } finally {
+    resetMemo_(false);
   }
+}
+
+/** One step of the daily job: an error is logged and mailed, and the next step still runs. */
+function jobStep_(action, label, fn) {
+  try {
+    fn();
+  } catch (e) {
+    log_('ERROR', action, '', label + ': ' + e.message, String(e.stack || e));
+    notifyOwner_(action, label + ': ' + e.message, String(e.stack || e));
+  }
+}
+
+function sendDueReports_() {
   var now = new Date();
   var dow = Utilities.formatDate(now, TZ, 'u');   // 1 = Monday
   var dom = Utilities.formatDate(now, TZ, 'd');
@@ -1782,7 +2567,7 @@ function sendScheduledReports() {
     if (String(u.Last_Report_Sent).slice(0, 10) === todayStr) return;   // never twice a day
     try {
       sendReportTo_(u, f);
-      updateRow_('Users', u._row, { Last_Report_Sent: nowStamp_() });
+      updateUser_(u.User_ID, { Last_Report_Sent: nowStamp_() });
       sent.push(u.Username);
     } catch (e) {
       failed.push(u.Username + ': ' + e.message);
@@ -1790,6 +2575,45 @@ function sendScheduledReports() {
   });
   log_(failed.length ? 'ERROR' : 'INFO', 'reports', '', 'Reports sent: ' + sent.length + ', failed: ' + failed.length, failed.join('\n'));
   if (failed.length) notifyOwner_('reports', failed.length + ' report emails failed', failed.join('\n'));
+}
+
+/**
+ * Keeps the Logs sheet from growing for ever: above MAX_LOG_ROWS the oldest rows go, down to about
+ * KEEP_LOG_ROWS. Corrections and cancellations (EDIT, CANCEL) are the audit trail and always stay.
+ */
+function trimLogs_() {
+  var sh = sheet_('Logs');
+  var last = sh.getLastRow();
+  if (last - 1 <= MAX_LOG_ROWS) return 0;
+  var levels = sh.getRange(2, headersOf_('Logs', sh).indexOf('Level') + 1, last - 1, 1).getValues();
+  var left = last - 1 - KEEP_LOG_ROWS, runs = [], removed = 0;
+  for (var i = 0; i < levels.length && left > 0; i++) {
+    if (/^(EDIT|CANCEL)$/.test(String(levels[i][0]))) continue;
+    var run = runs[runs.length - 1];
+    if (run && run.row + run.n === i + 2) run.n++;
+    else if (runs.length < 300) runs.push({ row: i + 2, n: 1 });     // each run is one call; the rest goes tomorrow
+    else break;
+    left--;
+  }
+  forget_('Logs');
+  runs.reverse().forEach(function (r) { sh.deleteRows(r.row, r.n); removed += r.n; });   // from the bottom: rows above keep their numbers
+  log_('INFO', 'cleanup', '', 'Removed ' + removed + ' old log rows', '');
+  return removed;
+}
+
+/**
+ * PDFs used to be remembered in Script Properties (pdf_…, pdfmeta_…); now PDF_Log does that. Those hold 500 KB
+ * in all, shared with the entry counters (seq_…): if they filled up, no entry could be saved. Removes the old
+ * ones, a minute's worth a day until none are left. The PDFs stay in Drive.
+ */
+function trimPdfKeys_() {
+  var props = PropertiesService.getScriptProperties(), until = Date.now() + 60000, removed = 0;
+  props.getKeys().filter(function (k) { return /^pdf(meta)?_/.test(k); }).forEach(function (k) {
+    if (Date.now() > until) return;
+    props.deleteProperty(k);
+    removed++;
+  });
+  return removed;
 }
 
 /** "Send me a test report now" button in the app. */
@@ -1832,16 +2656,16 @@ function sendReportTo_(u, freq) {
     var dueTotal = due.reduce(function (s, r) { return s + Number(r.Amount_INR || 0); }, 0);
     var cashDays = cash.filter(function (r) { return String(r.Outlet_ID) === id && inPeriod(r); }).length;
     grand += total;
-    rows += '<tr>' + td(o.Outlet_Name) + td(v.length, true) + td(money(total), true) + td(money(dueTotal) + ' (' + due.length + ')', true) +
+    rows += '<tr>' + td(htmlEsc_(o.Outlet_Name)) + td(v.length, true) + td(money(total), true) + td(money(dueTotal) + ' (' + due.length + ')', true) +
             td(cashDays + ' / ' + days, true) + '</tr>';
   });
   var cats = Object.keys(catTotals).sort(function (a, b) { return catTotals[b] - catTotals[a]; });
-  var catRows = cats.map(function (c) { return '<tr>' + td(c) + td(money(catTotals[c]), true) + '</tr>'; }).join('');
+  var catRows = cats.map(function (c) { return '<tr>' + td(htmlEsc_(c)) + td(money(catTotals[c]), true) + '</tr>'; }).join('');
   var label = { DAILY: 'Daily', WEEKLY: 'Weekly', MONTHLY: 'Monthly' }[freq];
   var range = period.from === period.to ? period.from : period.from + ' to ' + period.to;
   var th = function (t) { return '<th style="text-align:left;padding:6px 10px;background:#0f172a;color:#fff">' + t + '</th>'; };
   var html = '<div style="font-family:Arial,sans-serif;color:#0f172a;max-width:680px">' +
-    '<h2 style="margin:0 0 4px">' + label + ' petty cash report</h2><p style="color:#64748b;margin:0 0 16px">' + range + ' · for ' + u.Name + '</p>' +
+    '<h2 style="margin:0 0 4px">' + label + ' petty cash report</h2><p style="color:#64748b;margin:0 0 16px">' + range + ' · for ' + htmlEsc_(u.Name) + '</p>' +
     '<p style="font-size:18px"><b>Total petty expense: ' + money(grand) + '</b></p>' +
     '<table style="border-collapse:collapse;width:100%;font-size:14px"><tr>' + th('Outlet') + th('Vouchers') + th('Amount') + th('Due now') + th('Daily cash days') + '</tr>' +
     (rows || '<tr>' + td('No outlets') + '</tr>') + '</table>' +
@@ -1857,9 +2681,35 @@ function log_(level, action, user, message, details) {
   try {
     appendObj_('Logs', { Timestamp: nowStamp_(), Level: level, Action: action, User: user || '',
                          Message: String(message).slice(0, 500), Details: String(details || '').slice(0, 2000) });
+    return true;
   } catch (e) {
     console.error('Could not write to Logs: ' + e);
+    return false;
   }
+}
+
+var CLIENT_ERRORS_PER_HOUR = 60;
+
+/**
+ * Crashes and errors the phones noticed: items [{at, kind, message, stack, route, version, ua, mem}].
+ * Written to Logs with level CLIENT, no email. At most 20 at once and CLIENT_ERRORS_PER_HOUR per user;
+ * more than that is dropped, and the phone need not send it again.
+ */
+function clientError_(d, user) {
+  var items = (Array.isArray(d.items) ? d.items : []).slice(0, 20).filter(function (x) { return x && typeof x === 'object'; });
+  var cache = CacheService.getScriptCache();
+  var key = 'cerr_' + user.User_ID + '_' + Utilities.formatDate(new Date(), TZ, 'yyyy-MM-dd HH');
+  var used = Number(cache.get(key) || 0);
+  items = items.slice(0, Math.max(0, CLIENT_ERRORS_PER_HOUR - used));
+  if (!items.length) return { saved: 0 };
+  cache.put(key, String(used + items.length), 3600);
+  function cut(v, n) { return clean_(v && typeof v === 'object' ? JSON.stringify(v) : v).slice(0, n); }
+  var saved = items.filter(function (x) {
+    return log_('CLIENT', cut(x.kind, 40) || 'error', user.Username, cut(x.message, 300) || '(no message)',
+      ['at ' + cut(x.at, 40), 'screen ' + cut(x.route, 100), 'version ' + cut(x.version, 40), 'mem ' + cut(x.mem, 60),
+       'phone ' + cut(x.ua, 250), String(x.stack || '').slice(0, 1200)].join('\n'));
+  });
+  return { saved: saved.length };
 }
 
 /** Emails the owner on unexpected server errors, at most once per action per 30 minutes. */
@@ -1888,6 +2738,9 @@ function isTrue_(v) { return v === true || String(v).toUpperCase() === 'TRUE'; }
 function requireDate_(v) {
   var s = clean_(v);
   if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) fail_('VALIDATION', 'Date must look like 2026-12-31.');
+  // 2026-02-31 passes the check above; an impossible month would never show in any month's sheet.
+  var t = new Date(s + 'T00:00:00Z');
+  if (isNaN(t.getTime()) || t.toISOString().slice(0, 10) !== s) fail_('VALIDATION', 'There is no such date: ' + s + '.');
   var today = fmtDate_(new Date());
   if (s > today) fail_('VALIDATION', 'Date cannot be in the future.');
   return s;
