@@ -1821,6 +1821,7 @@
       document.querySelectorAll('.tabs a').forEach(function (a) { a.classList.toggle('on', a.dataset.tab === r); });
       if (location.hash !== lastRoute) { lastRoute = location.hash; window.scrollTo(0, 0); }   // a redraw keeps the scroll place
       if (r === 'new' && FORMS[parts[1]]) return viewForm(parts[1]);
+      if (OM.views && OM.views[r]) return OM.views[r](parts);
       if (r === 'uploads') return viewUploads();
       if (r === 'history') return viewHistory();
       if (r === 'imprest') return viewImprest();
@@ -1894,6 +1895,12 @@
     setInterval(function () { if (navigator.onLine) kickSync(false); }, 60000);
     netBanner();
   }
+
+  // Shared with the other screen files (js/pdfs.js, js/dash.js, …), which register screens in OM.views[route].
+  OM.ui = { state: state, $app: $app, esc: esc, inr: inr, today: today, nowIso: nowIso, ago: ago, toast: toast, busy: busy, header: header,
+    bindOutletPicker: bindOutletPicker, outlet: outlet, activeOutlets: activeOutlets, isAdmin: isAdmin, isManager: isManager,
+    salesCashCafe: salesCashCafe, apiError: apiError, logout: logout, isFresh: isFresh, markDirty: markDirty, skeleton: skeleton,
+    freshNote: freshNote, loadError: loadError, pdfProgress: pdfProgress, render: render, kickSync: kickSync, refreshCounts: refreshCounts };
 
   start();
 })();

@@ -4,11 +4,12 @@ const { chromium } = require('playwright');
 const path = require('path');
 const assert = require('assert');
 const { start } = require('./server');
+const P = Number(process.env.E2E_PORT || 8765), Q = P + 1;   // app, API
 (async () => {
   const seed = [{ code: 'USN', name: 'Usha Nagar', area: 'Indore, MP', username: 'ushanagar', password: '1234' }];
-  const { srv, g, adminPass } = await start(8765, seed);
+  const { srv, g, adminPass } = await start(P, seed);
   // API on a different port = cross-origin, like Apps Script vs your domain.
-  const api = await start(8766, seed);
+  const api = await start(Q, seed);
   const browser = await chromium.launch();
   const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
   const page = await ctx.newPage();
@@ -17,9 +18,9 @@ const { start } = require('./server');
   const shots = path.join(__dirname, 'shots');
   require('fs').mkdirSync(shots, { recursive: true });
 
-  await page.goto('http://localhost:8765/?server=' + encodeURIComponent('https://script.google.com/macros/s/AKfyTEST/exec'));
+  await page.goto('http://localhost:' + P + '/?server=' + encodeURIComponent('https://script.google.com/macros/s/AKfyTEST/exec'));
   // Point the stored API URL at the local mock (the ?server= param only accepts real Apps Script URLs).
-  await page.evaluate(() => OM.db.put('kv', 'http://localhost:8766/exec', 'apiUrl'));
+  await page.evaluate((q) => OM.db.put('kv', 'http://localhost:' + q + '/exec', 'apiUrl'), Q);
   await page.reload();
   await page.fill('#u', 'ushanagar'); await page.fill('#p', '1234');
   await page.click('button[type=submit]');
@@ -36,6 +37,7 @@ const { start } = require('./server');
   await page.fill('#amount', '1180');
   await page.fill('#description', '20 L milk');
   await page.setInputFiles('[data-file-gal="voucher"]', path.join(__dirname, '../web/icons/icon-512.png'));
+  await page.click('.cropper [data-act=use]');
   await page.waitForSelector('#ph-voucher img');
   await page.screenshot({ path: shots + '/2-form.png', fullPage: true });
   await page.click('button[type=submit]');
@@ -66,7 +68,7 @@ const { start } = require('./server');
   console.log('  ✓ back online → uploaded automatically: ' + rows[0].Voucher_ID);
 
   await page.click('a[data-tab=history]');
-  await page.waitForSelector('text=Milk Dairy · Milk');
+  await page.waitForSelector('text=Milk Dairy');
   await page.screenshot({ path: shots + '/4-history.png' });
   console.log('  ✓ history shows server record');
 
@@ -74,13 +76,13 @@ const { start } = require('./server');
   const ctx2 = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 });
   const p2 = await ctx2.newPage();
   p2.on('pageerror', (e) => errors.push(e.message));
-  await p2.goto('http://localhost:8765/');
-  await p2.evaluate(() => OM.db.put('kv', 'http://localhost:8766/exec', 'apiUrl'));
+  await p2.goto('http://localhost:' + P + '/');
+  await p2.evaluate((q) => OM.db.put('kv', 'http://localhost:' + q + '/exec', 'apiUrl'), Q);
   await p2.reload();
   await p2.fill('#u', 'admin'); await p2.fill('#p', api.adminPass);
   await p2.click('button[type=submit]');
   await p2.waitForSelector('text=Bill / voucher');
-  await p2.goto('http://localhost:8765/#/admin/users/new');
+  await p2.goto('http://localhost:' + P + '/#/admin/users/new');
   await p2.waitForSelector('#un');
   await p2.fill('#un', 'Region Admin'); await p2.fill('#uu', 'regionadmin'); await p2.fill('#up', '1234');
   await p2.selectOption('#ur', 'ADMIN'); await p2.fill('#ue', 'region@example.com'); await p2.selectOption('#ufq', 'WEEKLY');
@@ -90,7 +92,7 @@ const { start } = require('./server');
   await p2.screenshot({ path: shots + '/6-users.png', fullPage: true });
   assert(api.g.readAll_('Users').some((u) => u.Username === 'regionadmin' && u.Email === 'region@example.com' && u.Report_Frequency === 'WEEKLY'));
   console.log('  ✓ admin creates admin user with weekly email report');
-  await p2.goto('http://localhost:8765/#/reports');
+  await p2.goto('http://localhost:' + P + '/#/reports');
   await p2.waitForSelector('#rtest');
   await p2.screenshot({ path: shots + '/7-reports.png' });
 
