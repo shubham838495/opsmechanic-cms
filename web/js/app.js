@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.5.1';
+  var APP_VERSION = '1.6.0';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -433,35 +433,95 @@
 
   // ───────────── PDF shown inside the app ─────────────
 
+  function b64Bytes(b64) {
+    var bin = atob(b64), arr = new Uint8Array(bin.length);
+    for (var i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+
+  var pdfLib = null;
+  /** Loads the PDF joiner only when a list needs more than one part. */
+  function loadPdfLib() {
+    if (!pdfLib) {
+      pdfLib = new Promise(function (ok, no) {
+        var s = document.createElement('script');
+        s.src = 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js';
+        s.integrity = 'sha384-weMABwrltA6jWR8DDe9Jp5blk+tZQh7ugpCsF3JwSA53WZM9/14PjS5LAJNHNjAI';
+        s.crossOrigin = 'anonymous';
+        s.onload = function () { ok(window.PDFLib); };
+        s.onerror = function () { pdfLib = null; s.remove(); no(new Error('Could not load the PDF joiner. Check internet and try again.')); };
+        document.head.appendChild(s);
+      });
+    }
+    return pdfLib;
+  }
+
+  /** Asks the server for every part of the photo PDF and joins them into one file. */
+  function fetchPhotosPdf(q, p) {
+    var got = [];
+    function ask(i) {
+      return OM.api.call('photosPdf', Object.assign({}, q, { part: i, listSig: got.length ? got[0].listSig : '' }), { timeoutMs: 400000 }).then(function (r) {
+        got.push(r);
+        var n = r.parts || 1;
+        if (p.isClosed() || i + 1 >= n) return got;
+        p.step('part ' + (i + 2) + ' of ' + n + ' · ');
+        return ask(i + 1);
+      });
+    }
+    return ask(0).then(function () {
+      if (got.length === 1 && (got[0].parts || 1) === 1) return got[0];
+      if (p.isClosed()) return got[0];
+      var out = { name: String(got[0].name || 'photos.pdf').replace(/ part \d+ of \d+/, ''), entries: got[0].entries, skipped: 0,
+        photos: got.reduce(function (s, r) { return s + r.photos; }, 0), cached: got.every(function (r) { return r.cached; }) };
+      if (got.some(function (r) { return !r.data; })) { out.links = got.map(function (r) { return r.url; }); return out; }
+      p.step('joining parts · ');
+      return loadPdfLib().then(function (L) {
+        return L.PDFDocument.create().then(function (doc) {
+          return got.reduce(function (chain, r) {
+            return chain.then(function () { return L.PDFDocument.load(b64Bytes(r.data)); })
+              .then(function (src) { return doc.copyPages(src, src.getPageIndices()); })
+              .then(function (pages) { pages.forEach(function (pg) { doc.addPage(pg); }); });
+          }, Promise.resolve()).then(function () { return doc.save(); });
+        });
+      }).then(function (bytes) { out.bytes = bytes; return out; });
+    });
+  }
+
   /** Full-screen "making PDF" overlay with a running timer; returns {done(result), fail(err)}. */
   function pdfProgress(title) {
     var ov = document.createElement('div');
     ov.className = 'pdfv';
     ov.innerHTML = '<div class="pdfv-bar"><b>' + esc(title) + '</b><button type="button" class="btn sm light" data-x>✕ Close</button></div>' +
       '<div class="pdfv-body"><div class="pdfv-wait"><div class="spin"></div><p id="pdfT">Making PDF… 0 s</p>' +
-      '<p class="muted">Photos are being collected from Drive. Big date ranges take up to a minute. ' +
+      '<p class="muted">Photos are being collected from Drive. Big date ranges take a few minutes. ' +
       'The same PDF opens instantly next time.</p></div></div>';
     document.body.appendChild(ov);
-    var t0 = Date.now(), closed = false;
+    var t0 = Date.now(), closed = false, step = '';
     var timer = setInterval(function () {
       var el = ov.querySelector('#pdfT');
-      if (el) el.textContent = 'Making PDF… ' + Math.round((Date.now() - t0) / 1000) + ' s';
+      if (el) el.textContent = 'Making PDF… ' + step + Math.round((Date.now() - t0) / 1000) + ' s';
     }, 500);
     function close() { closed = true; clearInterval(timer); ov.remove(); }
     ov.querySelector('[data-x]').onclick = close;
     return {
+      step: function (t) { step = t; },
+      isClosed: function () { return closed; },
       done: function (r) {
         clearInterval(timer);
         if (closed) { toast('PDF ready — saved in Drive → Exports'); return; }
         var body = ov.querySelector('.pdfv-body');
         var info = r.photos + ' photos · ' + r.entries + ' entries' + (r.cached ? ' · instant (already made)' : '') +
-          (r.skipped ? ' · ' + r.skipped + ' left out (max 120 — pick fewer days)' : '');
-        if (!r.data) {
+          (r.skipped ? ' · ' + r.skipped + ' left out (pick fewer days)' : '');
+        if (r.links) {
+          body.innerHTML = '<div class="pdfv-wait"><p>The PDF is too big to show here. Open its parts in Drive:</p>' + r.links.map(function (u, i) {
+            return '<a class="btn accent" target="_blank" rel="noopener" href="' + esc(u) + '">Part ' + (i + 1) + '</a>'; }).join('') + '<p class="muted">' + esc(info) + '</p></div>';
+          return;
+        }
+        if (!r.data && !r.bytes) {
           body.innerHTML = '<div class="pdfv-wait"><p>The PDF is too big to show here.</p><a class="btn accent" target="_blank" rel="noopener" href="' + esc(r.url) + '">Open in Drive</a><p class="muted">' + esc(info) + '</p></div>';
           return;
         }
-        var bytes = atob(r.data), arr = new Uint8Array(bytes.length);
-        for (var i = 0; i < bytes.length; i++) arr[i] = bytes.charCodeAt(i);
+        var arr = r.bytes || b64Bytes(r.data);
         var file = new File([arr], r.name || 'photos.pdf', { type: 'application/pdf' });
         var url = URL.createObjectURL(file);
         var canShare = navigator.canShare && navigator.canShare({ files: [file] });
@@ -1480,8 +1540,8 @@
     document.getElementById('accPics').onclick = function () {
       if (!d.rows.length) { toast('Nothing in this list', true); return; }
       var p = pdfProgress(accTitle(d));
-      OM.api.call('photosPdf', { outletId: acc.outletId, from: acc.from, to: acc.to, vendor: acc.vendor, type: acc.type,
-        status: acc.status, q: acc.q, group: acc.group }, { timeoutMs: 330000 }).then(p.done, p.fail);
+      fetchPhotosPdf({ outletId: acc.outletId, from: acc.from, to: acc.to, vendor: acc.vendor, type: acc.type,
+        status: acc.status, q: acc.q, group: acc.group }, p).then(p.done).catch(p.fail);
     };
     bindAddPhoto(el, function () { drawAccounts(full); });
     bindEdit(el, loadAccounts);
@@ -1531,7 +1591,7 @@
       'body{font:13px system-ui,sans-serif;margin:24px;color:#0f172a}h1{font-size:18px;margin:0 0 4px}p{color:#64748b;margin:0 0 14px}' +
       'table{width:100%;border-collapse:collapse}th,td{border-bottom:1px solid #e2e8f0;padding:6px;text-align:left;vertical-align:top}' +
       'th{background:#0f172a;color:#fff}.n{text-align:right;white-space:nowrap}.g td{background:#f1f5f9;font-weight:700}tfoot td{font-weight:700;border-top:2px solid #0f172a}' +
-      '</style><h1>' + esc((state.boot.settings && state.boot.settings.Company_Name) || OM_CONFIG.appName || 'Outlet CMS') + ' — Accounts</h1><p>' + esc(accTitle(d)) + '</p>' +
+      '</style><h1>' + esc(state.boot.settings && state.boot.settings.Company_Name ? state.boot.settings.Company_Name + ' — Accounts' : 'Accounts') + '</h1><p>' + esc(accTitle(d)) + '</p>' +
       '<table><thead><tr><th>Date</th><th>No.</th><th>Outlet</th><th>Vendor</th><th>Description</th><th>Paid by / Status</th><th class="n">Amount</th></tr></thead><tbody>' +
       rows + '</tbody><tfoot><tr><td colspan="6">Total</td><td class="n">' + inr(d.total) + '</td></tr></tfoot></table>' +
       '<script>window.onload=function(){window.print()}<\/script>');

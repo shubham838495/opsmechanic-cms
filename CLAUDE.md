@@ -87,7 +87,7 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
 **Reports.**
 - `accounts_` returns filtered rows: type all/vouchers/bills, `status` all/paid/unpaid (vouchers count as paid), vendor, and the `q` search.
 - The app's live search (`accMatches`) must match `accSearchText_` on the server, so that the PDF contains exactly what is on screen.
-- `photosPdf_` renders HTML to PDF with up to 120 photos. It stores the result in `Exports/`, caches it by a hash of the filters and rows (Script Properties `pdf_<sig>`), and returns the bytes as base64 when they are 25 MB or less. The app shows the PDF itself (`pdfProgress`), because staff can't open the owner's Drive links.
+- `photosPdf_` renders HTML to PDF: vouchers and paid bills first (one entry's voucher + bill share a page), then unpaid bills vendor → date wise, then a vendor summary. It works in parts of `PDF_MAX_PHOTOS` photos (`d.part`), which `fetchPhotosPdf` in the app joins with pdf-lib (loaded from jsDelivr, pinned by hash). Bump `PDF_LAYOUT` when the layout changes. It stores the result in `Exports/`, caches it by a hash of the filters and rows (Script Properties `pdf_<sig>`), and returns the bytes as base64 when they are 25 MB or less. The app shows the PDF itself (`pdfProgress`), because staff can't open the owner's Drive links.
 - `buildImprestSheets_` writes the "Outlet CMS — Imprest Registers" spreadsheet, one tab per outlet per month. `sendScheduledReports` refreshes it daily.
 - **Corrections** (`getRecord_` / `editRecord_`): ADMIN and MANAGER only. Editable fields are whitelisted per kind in `EDIT_FIELDS`. A reason is required. Each change is logged to `Logs` with action `editRecord`, the old and new values, and the user.
 

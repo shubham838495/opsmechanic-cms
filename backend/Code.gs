@@ -870,7 +870,9 @@ function accSearchText_(r) {
 
 // ───────────────────────── PDF of voucher / bill photos ─────────────────────────
 
-var PDF_MAX_PHOTOS = 120;   // keeps one export inside Apps Script's time and size limits
+var PDF_MAX_PHOTOS = 100;   // photos per part: keeps one run inside Apps Script's time and size limits
+var PDF_LAYOUT = 'v2';      // change when the layout changes, so PDFs made with the old one are not reused
+var PDF_W = 640, PDF_PICS_H = 780, PDF_PAGE_H = 880;   // px on an A4 page: width, height for one entry's photos, whole page
 
 function driveIdFromUrl_(url) {
   var m = /\/d\/([A-Za-z0-9_-]{10,})/.exec(String(url || '')) || /[?&]id=([A-Za-z0-9_-]{10,})/.exec(String(url || ''));
@@ -883,16 +885,108 @@ function htmlEsc_(s) {
   });
 }
 
+/** Width and height of a JPEG or PNG, read from its header. null when they cannot be read. */
+function imageSize_(bytes) {
+  function b(i) { return bytes[i] & 255; }
+  function u16(i) { return b(i) * 256 + b(i + 1); }
+  if (b(0) === 0x89 && b(1) === 0x50) return { w: u16(18), h: u16(22) };
+  if (b(0) !== 0xFF || b(1) !== 0xD8) return null;
+  for (var i = 2; i + 9 < bytes.length;) {
+    if (b(i) !== 0xFF) return null;
+    var m = b(i + 1);
+    if (m === 0xFF) { i++; continue; }
+    if (m >= 0xC0 && m <= 0xCF && m !== 0xC4 && m !== 0xC8 && m !== 0xCC) {
+      var s = { w: u16(i + 7), h: u16(i + 5) };
+      return s.w && s.h ? s : null;
+    }
+    i += 2 + u16(i + 2);
+  }
+  return null;
+}
+
+/** Largest size that keeps the photo's shape inside maxW × maxH. */
+function fitBox_(s, maxW, maxH) {
+  var k = Math.min(maxW / s.w, maxH / s.h);
+  return { w: Math.floor(s.w * k), h: Math.floor(s.h * k) };
+}
+
 /**
- * Builds one PDF with the voucher and bill photos for the same filters as Accounts,
- * ordered date / vendor / voucher wise. Saves it in Drive and returns its link.
+ * Places one entry's photos so they always share one page. Two photos go side by side or one above
+ * the other, whichever prints them larger. Returns {html, h}.
+ */
+function placePics_(pics) {
+  var CAP = 18;
+  function cell(p, box) {
+    return '<div class="cap">' + p.cap + '</div>' + (p.src ? '<img src="' + p.src + '" width="' + box.w + '" height="' + box.h + '">' : p.note || '');
+  }
+  if (!pics.length) return { html: '<div class="none">No photo attached</div>', h: 20 };
+  var imgs = pics.filter(function (p) { return p.src; });
+  if (imgs.length < 2) {
+    var h = 0;
+    var out = pics.map(function (p) {
+      var box = p.src ? fitBox_(p.size, PDF_W, p.size.w > p.size.h ? 350 : PDF_PICS_H - 40) : null;
+      h += CAP + (box ? box.h : 18) + 6;
+      return '<div class="pic">' + cell(p, box) + '</div>';
+    });
+    return { html: out.join(''), h: h };
+  }
+  var a = pics[0], b = pics[1];
+  // side by side: both columns start at half the width
+  var half = Math.floor((PDF_W - 12) / 2);
+  var s1 = fitBox_(a.size, half, PDF_PICS_H - CAP), s2 = fitBox_(b.size, half, PDF_PICS_H - CAP);
+  // one above the other: full-width sizes, shrunk together until both fit the page height
+  var room = PDF_PICS_H - 2 * CAP - 12;
+  var t1 = fitBox_(a.size, PDF_W, room * 0.45), t2 = fitBox_(b.size, PDF_W, room - t1.h);
+  var paper = function (x, y) { return x.w * x.h + y.w * y.h; };
+  if (paper(s1, s2) >= paper(t1, t2)) {
+    return { html: '<table class="pair"><tr><td width="' + (half + 12) + '">' + cell(a, s1) + '</td><td width="' + half + '">' + cell(b, s2) + '</td></tr></table>',
+             h: CAP + Math.max(s1.h, s2.h) + 6 };
+  }
+  return { html: '<div class="pic">' + cell(a, t1) + '</div><div class="pic">' + cell(b, t2) + '</div>', h: 2 * CAP + t1.h + t2.h + 12 };
+}
+
+function vendorKey_(r) { return String(r.vendor || '').trim().replace(/\s+/g, ' ').toLowerCase(); }
+
+function rupees_(n) { return '₹' + Number(n).toFixed(2); }
+
+/** Last page of the PDF: one line per vendor with entries, paid, unpaid and total. */
+function vendorSummaryHtml_(rows, cancelled) {
+  var map = {}, keys = [], all = { n: 0, paid: 0, due: 0, total: 0 };
+  rows.forEach(function (r) {
+    var k = vendorKey_(r);
+    if (!map[k]) { map[k] = { name: r.vendor || '—', n: 0, paid: 0, due: 0, total: 0 }; keys.push(k); }
+    [map[k], all].forEach(function (s) { s.n++; s.total += r.amount; if (r.paid) s.paid += r.amount; else s.due += r.amount; });
+  });
+  keys.sort();
+  function line(tag, no, name, s) {
+    var c = function (v, right) { return '<' + tag + (right ? ' align="right"' : ' align="left"') + '>' + v + '</' + tag + '>'; };
+    return '<tr>' + c(no) + c(htmlEsc_(name)) + c(s.n, true) + (cancelled ? '' : c(rupees_(s.paid), true) + c(rupees_(s.due), true)) + c(rupees_(s.total), true) + '</tr>';
+  }
+  return '<h2>Vendor wise summary</h2><table class="sum" width="' + PDF_W + '"><tr><th align="left">#</th><th align="left">Vendor</th><th align="right">Entries</th>' +
+    (cancelled ? '' : '<th align="right">Paid</th><th align="right">Unpaid (due)</th>') + '<th align="right">Total</th></tr>' +
+    keys.map(function (k, i) { return line('td', i + 1, map[k].name, map[k]); }).join('') + line('th', '', 'TOTAL', all) + '</table>';
+}
+
+/**
+ * Voucher and bill photos for the same filters as Accounts, saved in Drive → Exports:
+ *   1. vouchers and paid bills, in the chosen order, voucher + bill of one entry on one page
+ *   2. unpaid bills, vendor wise and then date wise
+ *   3. vendor wise summary
+ * Long lists are made in parts of PDF_MAX_PHOTOS photos (d.part = 0, 1, …). The app joins them into one PDF.
  */
 function photosPdf_(d, user) {
   var data = accounts_(d, user);
+  if (!data.rows.length) fail_('VALIDATION', 'Nothing in this period.');
+  var inParts = d.part !== undefined && d.part !== null;      // older app versions ask for one PDF only
+  var part = inParts ? Math.max(0, Math.floor(Number(d.part)) || 0) : 0;
+  var cancelled = String(d.status || '') === 'cancelled';
+  var company = companyName_();
+  var listSig = Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5,
+    JSON.stringify([PDF_LAYOUT, company, d.outletId, d.group, data.from, data.to, d.vendor, d.type, d.status, d.q, data.rows.map(function (r) {
+      return [r.id, r.amount, r.date, r.vendor, r.status, r.voucherUrl, r.billUrl, r.booklet, r.ref, r.description]; })])));
+  if (part > 0 && d.listSig && d.listSig !== listSig) fail_('VALIDATION', 'An entry changed while the PDF was being made. Please make it again.');
   // Same filters and nothing changed since → hand back the PDF made last time (instant).
-  var sig = Utilities.base64EncodeWebSafe(Utilities.computeDigest(Utilities.DigestAlgorithm.MD5,
-    JSON.stringify([d.outletId, d.group, data.from, data.to, d.vendor, d.type, d.status, d.q, data.rows.map(function (r) {
-      return [r.id, r.amount, r.date, r.vendor, r.status, r.voucherUrl, r.billUrl]; })])));
+  var sig = listSig + '_' + (inParts ? part : 'one');
   var props = PropertiesService.getScriptProperties();
   var cached = props.getProperty('pdf_' + sig);
   if (cached) {
@@ -901,58 +995,98 @@ function photosPdf_(d, user) {
       if (!old.isTrashed()) return pdfResult_(old, JSON.parse(props.getProperty('pdfmeta_' + sig) || '{}'), true);
     } catch (e) { /* made again below */ }
   }
-  var by = String(d.group || 'date');
-  var rows = data.rows.slice();
-  if (by === 'vendor') rows.sort(function (a, b) { return a.vendor !== b.vendor ? (a.vendor < b.vendor ? -1 : 1) : (a.date < b.date ? -1 : 1); });
-  else if (by === 'voucher') rows.sort(function (a, b) { return a.id < b.id ? -1 : 1; });
-  else rows.sort(function (a, b) { return a.date !== b.date ? (a.date < b.date ? -1 : 1) : (a.id < b.id ? -1 : 1); });
 
-  var photoCount = 0, skipped = 0, parts = [];
+  var by = String(d.group || 'date');
+  function cmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+  function vendorDate(a, b) { return cmp(vendorKey_(a), vendorKey_(b)) || cmp(a.date, b.date) || cmp(a.id, b.id); }
+  function isDue(r) { return !r.paid && !cancelled; }
+  var first = data.rows.filter(function (r) { return !isDue(r); });
+  var due = data.rows.filter(isDue).sort(vendorDate);
+  first.sort(by === 'vendor' ? vendorDate : by === 'voucher' ? function (a, b) { return cmp(a.id, b.id); } :
+    function (a, b) { return cmp(a.date, b.date) || cmp(a.id, b.id); });
+  var rows = first.concat(due);
+
+  // Cut the list into parts without ever splitting one entry.
+  var chunks = [[]], inChunk = 0;
   rows.forEach(function (r) {
+    var n = (driveIdFromUrl_(r.voucherUrl) ? 1 : 0) + (driveIdFromUrl_(r.billUrl) ? 1 : 0);
+    if (inChunk + n > PDF_MAX_PHOTOS) { chunks.push([]); inChunk = 0; }
+    chunks[chunks.length - 1].push(r); inChunk += n;
+  });
+  if (part >= chunks.length) fail_('VALIDATION', 'This PDF has only ' + chunks.length + ' part(s).');
+  var skipped = 0;
+  if (!inParts) chunks.slice(1).forEach(function (c) { c.forEach(function (r) { skipped += (r.voucherUrl ? 1 : 0) + (r.billUrl ? 1 : 0); }); });
+
+  var vendorTotal = {}, dueTotal = 0;
+  due.forEach(function (r) { var k = vendorKey_(r); vendorTotal[k] = vendorTotal[k] || { n: 0, amt: 0 }; vendorTotal[k].n++; vendorTotal[k].amt += r.amount; dueTotal += r.amount; });
+
+  var html = [], used = part === 0 ? 60 : 0, photoCount = 0, lastVendor = null, dueStarted = part > 0 && isDue(chunks[part - 1][chunks[part - 1].length - 1]);
+  var prevRow = part > 0 ? chunks[part - 1][chunks[part - 1].length - 1] : null;
+  chunks[part].forEach(function (r) {
+    var head = '', headH = 0, newPage = false;
+    if (isDue(r)) {
+      if (!dueStarted) {
+        dueStarted = true; newPage = used > 60;
+        head += '<h2>Unpaid bills — vendor wise · ' + due.length + ' bill(s) · ' + rupees_(dueTotal) + '</h2>'; headH += 34;
+      }
+      var k = vendorKey_(r);
+      if (k !== lastVendor) {
+        head += '<div class="vendor">' + htmlEsc_(r.vendor || '—') + (prevRow && isDue(prevRow) && vendorKey_(prevRow) === k ? ' (continued)' : '') +
+          ' · ' + vendorTotal[k].n + ' unpaid bill(s) · ' + rupees_(vendorTotal[k].amt) + '</div>';
+        headH += 30; lastVendor = k;
+      }
+    }
     var pics = [];
     [['Voucher', r.voucherUrl], ['Bill', r.billUrl]].forEach(function (p) {
-      if (!p[1]) return;
       var id = driveIdFromUrl_(p[1]);
       if (!id) return;
-      if (photoCount >= PDF_MAX_PHOTOS) { skipped++; return; }
       try {
         var blob = DriveApp.getFileById(id).getBlob();
         var mime = blob.getContentType();
         if (/^image\//.test(mime)) {
-          pics.push('<div class="pic"><div class="cap">' + p[0] + '</div><img src="data:' + mime + ';base64,' +
-            Utilities.base64Encode(blob.getBytes()) + '"></div>');
+          var bytes = blob.getBytes();
+          pics.push({ cap: p[0], size: imageSize_(bytes) || { w: 3, h: 4 }, src: 'data:' + mime + ';base64,' + Utilities.base64Encode(bytes) });
           photoCount++;
         } else {
-          pics.push('<div class="pic"><div class="cap">' + p[0] + ' (PDF file — open link)</div><a href="' + htmlEsc_(p[1]) + '">' + htmlEsc_(p[1]) + '</a></div>');
+          pics.push({ cap: p[0] + ' (PDF file — open link)', note: '<a href="' + htmlEsc_(p[1]) + '">' + htmlEsc_(p[1]) + '</a>' });
         }
       } catch (e) {
-        pics.push('<div class="pic"><div class="cap">' + p[0] + ' — could not open file</div></div>');
+        pics.push({ cap: p[0] + ' — could not open file' });
       }
     });
-    parts.push('<div class="entry"><div class="hd"><b>' + htmlEsc_(r.date) + ' · ' + htmlEsc_(r.id) + (r.booklet ? ' · Booklet ' + htmlEsc_(r.booklet) : '') + ' · ' + htmlEsc_(r.vendor) +
-      '</b><span>₹' + r.amount.toFixed(2) + '</span></div><div class="sub">' + htmlEsc_(r.outlet) + ' · ' + htmlEsc_(r.kind) + ' · ' +
-      htmlEsc_(r.status) + (r.ref ? ' · Ref ' + htmlEsc_(r.ref) : '') + (r.description ? ' · ' + htmlEsc_(r.description) : '') + '</div>' +
-      (pics.length ? pics.join('') : '<div class="none">No photo attached</div>') + '</div>');
+    var placed = placePics_(pics);
+    var h = headH + 58 + placed.h;
+    if (used + h > PDF_PAGE_H && used > 0) newPage = true;
+    if (newPage && used > 0) { html.push('<div class="brk"></div>'); used = 0; }
+    used += h;
+    html.push(head + '<div class="entry"><table class="hd" width="' + PDF_W + '"><tr><td><b>' + htmlEsc_(r.date) + ' · ' + htmlEsc_(r.id) +
+      (r.booklet ? ' · Booklet ' + htmlEsc_(r.booklet) : '') + ' · ' + htmlEsc_(r.vendor) + '</b></td><td align="right" width="90"><b>' + rupees_(r.amount) + '</b></td></tr></table>' +
+      '<div class="sub">' + htmlEsc_(r.outlet) + ' · ' + htmlEsc_(r.kind) + ' · ' + htmlEsc_(r.status) + (r.ref ? ' · Ref ' + htmlEsc_(r.ref) : '') +
+      (r.description ? ' · ' + htmlEsc_(r.description) : '') + '</div>' + placed.html + '</div>');
   });
-  if (!rows.length) fail_('VALIDATION', 'Nothing in this period.');
 
-  var title = (companyName_() || APP_NAME) + ' — Voucher & bill photos';
-  var sub = (d.outletId && d.outletId !== 'ALL' ? requireOutletForRead_(user, d.outletId).Outlet_Name : 'All outlets') + ' · ' +
-    { date: 'Date wise', vendor: 'Vendor wise', voucher: 'Voucher wise' }[by] + ' · ' + data.from + ' to ' + data.to +
-    ' · ' + rows.length + ' entries · Total ₹' + data.total.toFixed(2);
-  var html = '<html><head><meta charset="utf-8"><style>' +
-    'body{font-family:Arial,sans-serif;font-size:11px;color:#0f172a}h1{font-size:16px;margin:0}.top{color:#64748b;margin:2px 0 12px}' +
-    '.entry{page-break-inside:avoid;border-top:2px solid #0f172a;padding:8px 0 10px}.hd{display:flex;justify-content:space-between;font-size:12px}' +
-    '.sub{color:#475569;margin:2px 0 6px}.pic{margin:6px 0}.cap{font-weight:bold;margin-bottom:3px}img{max-width:100%;max-height:820px}' +
-    '.none{color:#b45309}.warn{color:#b45309;margin-top:12px}</style></head><body>' +
-    '<h1>' + htmlEsc_(title) + '</h1><div class="top">' + htmlEsc_(sub) + '</div>' + parts.join('') +
-    (skipped ? '<div class="warn">' + skipped + ' more photo(s) not included (max ' + PDF_MAX_PHOTOS + ' per PDF). Pick a shorter date range.</div>' : '') +
-    '</body></html>';
-  var name = 'Photos ' + by + ' ' + data.from + ' to ' + data.to + '.pdf';
-  var pdf = Utilities.newBlob(html, 'text/html', 'photos.html').getAs('application/pdf').setName(name);
+  var top = '';
+  if (part === 0) {
+    top = '<h1>' + htmlEsc_((company ? company + ' — ' : '') + 'Voucher & bill photos') + '</h1><div class="top">' +
+      htmlEsc_((d.outletId && d.outletId !== 'ALL' ? requireOutletForRead_(user, d.outletId).Outlet_Name : 'All outlets') + ' · ' +
+      ({ date: 'Date wise', vendor: 'Vendor wise', voucher: 'Voucher wise' }[by] || 'Date wise') + ' · ' + data.from + ' to ' + data.to +
+      ' · ' + rows.length + ' entries · Total ' + rupees_(data.total)) + '</div>';
+  }
+  var last = !inParts || part === chunks.length - 1;
+  var page = '<html><head><meta charset="utf-8"><title>Voucher and bill photos</title><style>' +
+    'body{font-family:Arial,sans-serif;font-size:11px;color:#0f172a}h1{font-size:16px;margin:0}h2{font-size:14px;margin:0 0 8px}.top{color:#64748b;margin:2px 0 12px}' +
+    '.brk{page-break-before:always;height:0;font-size:0}.entry{page-break-inside:avoid;border-top:2px solid #0f172a;padding:6px 0 8px}' +
+    'table{border-collapse:collapse}.hd td{font-size:12px;padding:0}.sub{color:#475569;margin:2px 0 6px}.pic{margin:0 0 6px}.cap{font-weight:bold;font-size:11px;height:15px;margin-bottom:3px}' +
+    '.pair td{vertical-align:top;padding:0}.vendor{background:#f1f5f9;font-weight:bold;font-size:12px;padding:5px 6px;margin-bottom:6px}' +
+    '.sum td,.sum th{border:1px solid #cbd5e1;padding:5px 6px;font-size:11px}.sum th{background:#f1f5f9}' +
+    '.none{color:#b45309}.warn{color:#b45309;margin-top:12px}</style></head><body>' + top + html.join('') +
+    (skipped ? '<div class="warn">' + skipped + ' more photo(s) not included. Update the app (close and open it) to get them all in one PDF.</div>' : '') +
+    (last ? '<div class="brk"></div>' + vendorSummaryHtml_(rows, cancelled) : '') + '</body></html>';
+  var name = 'Photos ' + by + ' ' + data.from + ' to ' + data.to + (inParts && chunks.length > 1 ? ' part ' + (part + 1) + ' of ' + chunks.length : '') + '.pdf';
+  var pdf = Utilities.newBlob(page, 'text/html', 'photos.html').getAs('application/pdf').setName(name);
   var file = subFolder_(rootPhotoFolder_(), 'Exports').createFile(pdf);
   log_('INFO', 'photosPdf', user.Username, 'Made ' + name + ' (' + photoCount + ' photos)', file.getUrl());
-  var meta = { photos: photoCount, skipped: skipped, entries: rows.length };
+  var meta = { photos: photoCount, skipped: skipped, entries: rows.length, parts: inParts ? chunks.length : 1, listSig: listSig };
   props.setProperty('pdf_' + sig, file.getId());
   props.setProperty('pdfmeta_' + sig, JSON.stringify(meta));
   return pdfResult_(file, meta, false);
@@ -963,7 +1097,7 @@ var PDF_INLINE_MAX = 25 * 1024 * 1024;   // send the PDF itself to the phone up 
 /** The app shows the PDF itself, so staff without access to the owner's Drive can open it too. */
 function pdfResult_(file, meta, cached) {
   var out = { url: file.getUrl(), name: file.getName(), photos: meta.photos || 0, skipped: meta.skipped || 0,
-              entries: meta.entries || 0, cached: !!cached };
+              entries: meta.entries || 0, parts: meta.parts || 1, listSig: meta.listSig || '', cached: !!cached };
   if (file.getSize() <= PDF_INLINE_MAX) out.data = Utilities.base64Encode(file.getBlob().getBytes());
   return out;
 }

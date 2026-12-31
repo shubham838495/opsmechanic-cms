@@ -406,6 +406,31 @@ ok('photos PDF comes back to the app, second time from cache', () => {
   assert(r2.data.cached && r2.data.url === r1.data.url);
 });
 
+ok('photos PDF: no app name, unpaid bills vendor then date wise, summary last, parts cover everything', () => {
+  const o = g.readAll_('Outlets').find((x) => x.Outlet_Code === 'IMP');
+  const pic = { data: tinyJpeg, mime: 'image/jpeg' };
+  const bill = (id, vendor, date, amount) => assert(g.post({ action: 'submitDueBill', token: A(), data: { clientId: id, outletId: o.Outlet_ID, date, vendor, amount, note: 'pdforder', photos: { bill: pic } } }).ok);
+  bill('pdforder-1', 'Pdf Beta', today, 30); bill('pdforder-2', 'Pdf Alpha', today, 20); bill('pdforder-3', 'Pdf Beta', yesterday, 10);
+  assert(g.post({ action: 'submitVoucher', token: A(), data: { clientId: 'pdforder-4', outletId: o.Outlet_ID, date: today, vendor: 'Pdf Zed', amount: 5, description: 'pdforder', photos: { voucher: pic, bill: pic } } }).ok);
+  const d = { outletId: o.Outlet_ID, from: yesterday, to: today, q: 'pdforder', group: 'date' };
+  const html = (r) => g.__state.files.find((f) => f.getUrl() === r.data.url).blob.html;
+  const one = g.post({ action: 'photosPdf', token: A(), data: Object.assign({ part: 0 }, d) });
+  assert(one.ok && one.data.parts === 1 && one.data.photos === 5, JSON.stringify(one).slice(0, 200));
+  const h = html(one);
+  assert(!/Outlet CMS/.test(h));
+  const id = (c) => { const r = g.readAll_('Due_Bills').find((b) => b.Client_ID === c); return h.indexOf(r.Bill_ID); };
+  const at = [h.indexOf('Pdf Zed'), h.indexOf('Unpaid bills'), id('pdforder-2'), id('pdforder-3'), id('pdforder-1'), h.indexOf('Vendor wise summary')];
+  assert.deepStrictEqual(at, at.slice().sort((a, b) => a - b), 'order ' + at); assert(at[0] > 0);
+  g.PDF_MAX_PHOTOS = 2;
+  const p0 = g.post({ action: 'photosPdf', token: A(), data: Object.assign({ part: 0, vendor: 'pdf' }, d) });
+  assert.strictEqual(p0.data.parts, 3);
+  const rest = [1, 2].map((part) => g.post({ action: 'photosPdf', token: A(), data: Object.assign({ part, vendor: 'pdf', listSig: p0.data.listSig }, d) }));
+  assert.strictEqual(p0.data.photos + rest[0].data.photos + rest[1].data.photos, 5);
+  assert(!/Vendor wise summary/.test(html(p0)) && /Vendor wise summary/.test(html(rest[1])));
+  assert.strictEqual(g.post({ action: 'photosPdf', token: A(), data: Object.assign({ part: 1, vendor: 'pdf', listSig: 'old' }, d) }).code, 'VALIDATION');
+  g.PDF_MAX_PHOTOS = 100;
+});
+
 ok('edit: manager and admin can correct entries, staff cannot; every change is logged', () => {
   const o = g.readAll_('Outlets').find((x) => x.Outlet_Code === 'IMP');
   const v = g.readAll_('Vouchers').find((x) => x.Client_ID === 'findfind-1');
