@@ -130,7 +130,7 @@
           : '<span class="cal-d off' + (isToday ? ' now' : '') + '"><b>' + n + '</b></span>';
       }
       var pdfs = d.pdfs.slice().sort(function (p, q) { return String(p.createdAt) < String(q.createdAt) ? 1 : -1; });
-      var shown = showAll ? pdfs : pdfs.slice(0, LIST_SHORT);
+      var rowsOf = wholes(pdfs), shown = showAll ? rowsOf : rowsOf.slice(0, LIST_SHORT);
       el.innerHTML = '<div class="card cal">' +
         '<div class="cal-sum"><b>' + (total ? count.made + ' of ' + many(total, 'day') + ' done' : 'No entries this month') + '</b>' +
         (total ? '<span class="cal-bar" aria-hidden="true"><u style="width:' + Math.round(100 * count.made / total) + '%"></u></span>' : '') + '</div>' +
@@ -146,16 +146,22 @@
           '<button class="btn accent">📂 Open PDF for these dates</button></form>' : '') +
         '<div class="card list cal-list"><h2>PDFs already made</h2>' + (shown.length ? shown.map(function (p) {
           var f = filterText(p.filters);
-          return '<div class="item"><div class="main"><b>' + esc(p.from && p.to ? range(p.from, p.to) : p.name) + (Number(p.part) > 1 || hasSibling(pdfs, p) ? ' · Part ' + esc(p.part || 1) : '') + '</b>' +
+          return '<div class="item"><div class="main"><b>' + esc(p.from && p.to ? range(p.from, p.to) : p.name) + (!p.ids && (Number(p.part) > 1 || hasSibling(pdfs, p)) ? ' · Part ' + esc(p.part || 1) : '') + '</b>' +
             '<div class="sub">' + (Number(p.entries) >= 0 && p.entries !== '' ? many2(Number(p.entries)) + ' · ' + many(Number(p.photos) || 0, 'photo') : '') + (f ? ' · ' + esc(f) : '') + '</div>' +
             '<div class="sub">' + esc((p.by ? p.by + ', ' : '') + when(p.createdAt)) + '</div></div>' +
-            (canOpen(p) ? '<button type="button" class="btn sm light" data-open="' + esc(p.id) + '" aria-label="Open PDF ' + esc(p.from && p.to ? range(p.from, p.to) : p.name) + '">Open</button>' : '') + '</div>';
+            (canOpen(p) ? '<button type="button" class="btn sm light" ' + (p.ids ? 'data-whole="' + esc(p.list) : 'data-open="' + esc(p.id)) + '" aria-label="Open PDF ' + esc(p.from && p.to ? range(p.from, p.to) : p.name) + '">Open</button>' : '') + '</div>';
         }).join('') : '<p class="muted">None for this month yet.</p>') +
-        (pdfs.length > shown.length ? '<button type="button" class="btn light" id="pdfMore">Show all ' + pdfs.length + '</button>' : '') + '</div>' +
+        (rowsOf.length > shown.length ? '<button type="button" class="btn light" id="pdfMore">Show all ' + rowsOf.length + '</button>' : '') + '</div>' +
         ui.freshNote(d.fetchedAt, stale, offline);
 
       el.querySelectorAll('[data-day]').forEach(function (b) { b.onclick = function () { sheet(byDate[b.dataset.day], pdfs, b); }; });
       el.querySelectorAll('[data-open]').forEach(function (b) { b.onclick = function () { openPdf(b.dataset.open, o.name + ' — ' + monthName(m)); }; });
+      el.querySelectorAll('[data-whole]').forEach(function (b) {
+        b.onclick = function () {
+          var p = rowsOf.filter(function (x) { return x.ids && x.list === b.dataset.whole; })[0];
+          if (online()) ui.pdfProgress.openPieces(p, o.name + ' — ' + range(p.from, p.to), refresh);
+        };
+      });
       var form = document.getElementById('pdfRange');
       if (form) {
         form.onchange = function () { rangeOf = { from: form.prFrom.value, to: form.prTo.value }; };
@@ -238,6 +244,28 @@
     if ((Number(a.part) || 1) === (Number(b.part) || 1)) return false;
     if (a.list || b.list) return a.list === b.list;
     return a.from === b.from && a.to === b.to && JSON.stringify(a.filters || '') === JSON.stringify(b.filters || '');
+  }
+  /** PDFs made in pieces are listed as one, and only when every piece is there. Other PDFs stay as they are. */
+  function wholes(pdfs) {
+    var lists = {}, out = [];
+    pdfs.forEach(function (p) {
+      if (!p.piece) { out.push(p); return; }
+      var w = lists[p.list];
+      if (!w) out.push(w = lists[p.list] = Object.assign({}, p, { byPart: {}, name: String(p.name).replace(/ part \d+(?=\.pdf$)/, '') }));
+      (w.byPart[p.part] = w.byPart[p.part] || []).push(p);
+    });
+    return out.filter(function (w) {
+      if (!w.byPart) return true;
+      var all = [];
+      Object.keys(w.byPart).sort(function (a, b) { return a - b; }).forEach(function (k) { all = all.concat(w.byPart[k].slice().reverse()); });
+      function sum(f) { return all.reduce(function (s, p) { return s + (Number(p[f]) || 0); }, 0); }
+      w.ids = all.map(function (p) { return p.id; });
+      w.entries = sum('entries'); w.photos = sum('photos');
+      w.from = all.map(function (p) { return p.from; }).sort()[0];
+      w.to = all.map(function (p) { return p.to; }).sort().pop();
+      w.canOpen = all.every(canOpen);
+      return sum('all') === w.total;
+    });
   }
   function hasSibling(list, p) { return list.some(function (x) { return sibling(x, p); }); }
 

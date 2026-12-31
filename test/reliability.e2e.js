@@ -57,11 +57,11 @@ function build(name, change) {
   }).listen(API);
 
   // Web server whose folder can be swapped = a new deploy.
-  let root = build('v900');
+  let root = build('v900'), staleSw = null;     // staleSw: the plain sw.js address still answers with this older deploy
   const web = http.createServer((req, res) => {
     let p = decodeURIComponent(req.url.split('?')[0]);
     if (p.endsWith('/')) p += 'index.html';
-    const f = path.join(root, p);
+    const f = path.join(staleSw && req.url === '/sw.js' ? staleSw : root, p);
     if (!fs.existsSync(f)) { res.writeHead(404); return res.end('nf'); }
     res.writeHead(200, { 'Content-Type': TYPES[path.extname(f)] || 'application/octet-stream', 'Cache-Control': 'max-age=600' });   // like GitHub Pages
     fs.createReadStream(f).pipe(res);
@@ -380,21 +380,36 @@ function build(name, change) {
   assert.strictEqual(loads, 1); assert.strictEqual(await stamp(), 'v901,v901,v901'); assert.strictEqual(await cacheNames(), 'om-cms-v901');
   console.log('  ✓ update: waits while a form is open, then one reload into a whole new version');
 
+  // Release while the network still hands out the old sw.js under its plain address; the user is in Accounts with a typed date.
+  await page.evaluate(() => { location.hash = '#/accounts'; }); await page.waitForSelector('#aFrom'); await page.fill('#aFrom', '2026-01-01');
+  staleSw = root; root = build('v904');
+  await page.evaluate(() => { const b = Date.now; Date.now = () => b() + 6 * 60000; document.dispatchEvent(new Event('visibilitychange')); });
+  await page.waitForSelector('#pdfBg >> text=New version ready', { timeout: 20000 });
+  assert.strictEqual(await stamp(), 'v901,v901,v901');
+  await page.click('[data-upd]');
+  await until(() => stamp().then((s) => s === 'v904,v904,v904').catch(() => false), 'updated by tapping');
+  await page.reload(); await page.waitForTimeout(1500);
+  assert.strictEqual(await stamp(), 'v904,v904,v904', 'the old sw.js does not bring the old version back');
+  await page.evaluate(() => { location.hash = '#/more'; }); await page.click('#updCheck'); await page.waitForSelector('text=This is the newest version');
+  staleSw = null;
+  await page.evaluate(() => { location.hash = '#/home'; }); await page.waitForSelector('text=Bill / voucher');
+  console.log('  ✓ update found past a stale copy, offered while busy, applied on tap');
+
   root = build('v902', (dir) => fs.unlinkSync(path.join(dir, 'js/pdfs.js')));       // half-finished deploy
   await page.evaluate(() => navigator.serviceWorker.getRegistration().then((r) => r.update()).catch(() => {}));
   await page.waitForTimeout(1500);
-  assert.strictEqual(await cacheNames(), 'om-cms-v901');
+  assert.strictEqual(await cacheNames(), 'om-cms-v904');
   await ctx.setOffline(true);
   await page.reload(); await page.waitForSelector('text=Bill / voucher');
-  assert.strictEqual(await stamp(), 'v901,v901,v901');
+  assert.strictEqual(await stamp(), 'v904,v904,v904');
   await page.waitForSelector('#net:has-text("Offline")');
   await ctx.setOffline(false);
   console.log('  ✓ a deploy with a missing file is ignored; the old version keeps working offline');
 
-  root = build('v901');
-  await page.evaluate(() => caches.delete('om-cms-v901'));                         // phone cleared the cache
+  root = build('v904');
+  await page.evaluate(() => caches.delete('om-cms-v904'));                         // phone cleared the cache
   await page.reload(); await page.waitForSelector('text=Bill / voucher');
-  await until(() => page.evaluate(() => caches.open('om-cms-v901').then((c) => c.keys()).then((k) => k.length >= 14)), 'cache filled again');
+  await until(() => page.evaluate(() => caches.open('om-cms-v904').then((c) => c.keys()).then((k) => k.length >= 14)), 'cache filled again');
   console.log('  ✓ cleared app cache fills itself again');
 
   // First visit, and phones still on the version before this one.
@@ -423,11 +438,11 @@ function build(name, change) {
     await ph.page.evaluate(() => navigator.serviceWorker.ready);
     await ph.page.reload(); await ph.page.waitForSelector('text=Bill / voucher');
     await queue(ph.page, 'voucher', { vendor: 'From old app', createdAt: '2020-01-01T00:00:00Z' }).catch(() => {});
-    root = build('v903');
+    root = build('v905');
     await ph.page.reload(); await ph.page.waitForSelector('text=Bill / voucher');
-    await until(() => ph.page.evaluate(() => caches.keys().then((k) => k.join() === 'om-cms-v903')).catch(() => false), 'old cache replaced');
+    await until(() => ph.page.evaluate(() => caches.keys().then((k) => k.join() === 'om-cms-v905')).catch(() => false), 'old cache replaced');
     await ph.page.reload(); await ph.page.waitForSelector('text=Bill / voucher');
-    assert.strictEqual(await ph.page.evaluate(() => [document.querySelector('meta[name=build]').content, self.CORE_BUILD, self.APP_BUILD].join()), 'v903,v903,v903');
+    assert.strictEqual(await ph.page.evaluate(() => [document.querySelector('meta[name=build]').content, self.CORE_BUILD, self.APP_BUILD].join()), 'v905,v905,v905');
     await until(() => rows('Vouchers').some((r) => r.Vendor_Name === 'From old app'), 'entry saved by the old app uploads');
     await ph.ctx.close();
     console.log('  ✓ phone on the previous live version moves over whole, with its waiting entry');

@@ -55,7 +55,7 @@ var SCHEMA = {
   Imprest_Reimbursements: ['Reimb_ID', 'Client_ID', 'Outlet_ID', 'Outlet_Name', 'Date', 'Amount_INR', 'Mode',
                'Ref_No', 'Note', 'Proof_URL', 'Submitted_By', 'Created_On_Device', 'Synced_At', 'Cancelled'],
   PDF_Log:    ['PDF_ID', 'Created_At', 'Created_By', 'Outlet_ID', 'Outlet_Name', 'From', 'To', 'Filters', 'Entries', 'Photos',
-               'Part', 'File_ID', 'File_Name', 'Sig', 'Days', 'Status_Skipped'],
+               'Part', 'File_ID', 'File_Name', 'Sig', 'Days', 'Status_Skipped', 'Content'],
   Stock_Items:  ['Item', 'Category', 'Purchase_Unit', 'Consumption_Unit', 'Barcode'],
   Stock_Counts: ['Count_Key', 'Outlet_ID', 'Outlet_Name', 'Kind', 'Date', 'Cupboard', 'Items', 'Updated_At', 'Updated_By', 'Lines'],
   Settings:   ['Key', 'Value'],
@@ -68,7 +68,7 @@ var TEXT_COLUMNS = ['Outlet_ID', 'Outlet_Code', 'User_ID', 'Username', 'Outlet_I
   'Synced_At', 'Paid_On', 'Created_At', 'Last_Login', 'Timestamp', 'Last_Report_Sent',
   'Pay_Ref', 'Platform_Sales', 'Cancelled', 'Expense_From', 'Imprest_Amount',
   'Outlet_Name', 'Area', 'Name', 'Vendor_Name', 'Category', 'Description', 'Note', 'Remarks', 'Message', 'Details',
-  'PDF_ID', 'From', 'To', 'Filters', 'File_ID', 'File_Name', 'Sig', 'Days',
+  'PDF_ID', 'From', 'To', 'Filters', 'File_ID', 'File_Name', 'Sig', 'Days', 'Content',
   'Item', 'Purchase_Unit', 'Consumption_Unit', 'Barcode', 'Count_Key', 'Cupboard', 'Updated_At', 'Lines'];
 
 var DEFAULT_LISTS = {
@@ -1121,6 +1121,7 @@ function accSearchText_(r) {
 
 var PDF_LAYOUT = 'v3';                       // change when the look changes, so PDFs in the old look are not handed out again
 var PDF_MAX_PHOTOS = 120;                    // photos in one PDF; a longer list goes on in the next part
+var PDF_PIECE_PHOTOS = 25;                   // photos in one piece, when the app makes the pieces side by side and joins them
 var PDF_MAX_ENTRIES = 1500;                  // entries in one PDF (keeps the Days cell far below Sheets' 50,000 characters)
 var PDF_MAX_BYTES = 22 * 1024 * 1024;        // photo bytes in one PDF: stays below PDF_INLINE_MAX, and below 50 MB as base64
 var PDF_INLINE_MAX = 25 * 1024 * 1024;       // send the PDF itself to the phone up to this size
@@ -1162,6 +1163,11 @@ function pdfText_(s) {
  * are listed in a table at the end of their section. A long list is made in parts: ask again with offset = nextOffset
  * (and listSig, so a list that changed in between is noticed) until nextOffset is null.
  * The file is saved in Drive → Exports and noted in PDF_Log.
+ *
+ * Quick way, used by the app: {plan: true} answers at once with the pieces (pdfPlan_). The app then asks for
+ * {piece: 1…n, listSig} several at a time and joins the files. A piece whose printed content did not change is
+ * taken from an earlier list, so a new entry only means making the piece it is in. have = PDF ids the phone still
+ * has: their bytes are not sent again. pieceNext in an answer: the piece was too heavy, ask again with that offset.
  */
 function photosPdf_(d, user) {
   var started = Date.now();
@@ -1169,7 +1175,19 @@ function photosPdf_(d, user) {
   if (!data.rows.length) fail_('VALIDATION', 'Nothing in this period.');
   var offset = Number(d.offset || 0);
   if (!(offset >= 0) || Math.floor(offset) !== offset) fail_('VALIDATION', 'Wrong part of the PDF. Make it again.');
-  var job = pdfJob_(d, data);
+  var job = pdfJob_(d, data), skip = d.noData ? true : Array.isArray(d.have) ? d.have.map(String) : false, piece = null;
+  if (d.plan || d.piece) {
+    var plan = pdfPlan_(job);
+    if (d.plan) {
+      return { plan: true, listSig: job.listSig, totalEntries: job.rows.length, name: pdfName_(job, { offset: 0, next: null }),
+               pieces: plan.map(function (p) { return { entries: p.end - p.from, photos: p.photos }; }) };
+    }
+    if (String(d.listSig) !== job.listSig) fail_('VALIDATION', 'Entries were added or changed meanwhile. Make the PDF again from the first part.');
+    piece = plan[Number(d.piece) - 1];
+    if (!piece) fail_('VALIDATION', 'Wrong part of the PDF. Make it again.');
+    offset = offset || piece.from;
+    if (offset < piece.from || offset >= piece.end) fail_('VALIDATION', 'Wrong part of the PDF. Make it again.');
+  }
   if (offset > 0 && d.listSig && String(d.listSig) !== job.listSig) {
     fail_('VALIDATION', 'Entries were added or changed meanwhile. Make the PDF again from the first part.');
   }
@@ -1178,8 +1196,13 @@ function photosPdf_(d, user) {
 
   // Same list and nothing changed since → hand back the PDF made last time (instant).
   pdfLogReady_();
-  var hit = pdfReuse_(sig, d.noData);
+  var hit = pdfReuse_(sig, skip);
   if (hit) return hit;
+  if (piece && offset === piece.from) {
+    piece.content = pdfContentSig_(job, piece);
+    hit = pdfReuseContent_(job, piece, sig, user, skip);
+    if (hit) return hit;
+  }
 
   // Two taps, or a phone retry, must not make the same PDF twice: the second one waits for the first.
   var cache = CacheService.getScriptCache(), key = 'pdfmaking_' + sig;
@@ -1192,10 +1215,10 @@ function photosPdf_(d, user) {
   try {
     SpreadsheetApp.flush();
     forget_('PDF_Log');       // read it again: the other run may have just finished
-    hit = pdfReuse_(sig, d.noData);
+    hit = pdfReuse_(sig, skip);
     if (hit) return hit;
     if (Date.now() - started > PDF_WAIT_THEN_MAKE_MS) fail_('VALIDATION', 'The PDF could not be made this time. Try again.');
-    return pdfMake_(job, offset, sig, started, user, d.noData);
+    return pdfMake_(job, offset, sig, started, user, skip, piece);
   } finally {
     cache.remove(key);
   }
@@ -1228,6 +1251,13 @@ function pdfJob_(d, data) {
   function isDue(r) { return !r.paid && filters.status !== 'cancelled'; }
   var due = rows.filter(isDue).sort(vendorDate);
   rows = rows.filter(function (r) { return !isDue(r); }).sort(group === 'vendor' ? vendorDate : function (a, b) { return by(a, b, order); });
+  // In pieces, the entries without a photo come last in their section: one table each, not one in every piece.
+  var pieces = !!(d.plan || d.piece);
+  function photosFirst(list) {
+    function has(r) { return pdfUrls_(r).length > 0; }
+    return list.filter(has).concat(list.filter(function (r) { return !has(r); }));
+  }
+  if (pieces) { rows = photosFirst(rows); due = photosFirst(due); }
   var dueAt = rows.length, dueSums = {}, dueTotal = 0;
   rows = rows.concat(due);
   due.forEach(function (r) {
@@ -1250,23 +1280,96 @@ function pdfJob_(d, data) {
   var listSig = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, JSON.stringify([PDF_LAYOUT, clean_(d.outletId) || 'ALL',
     data.from, data.to, filters, title, code, ids.map(function (id) { return names[id]; }),
     rows.map(function (r, i) { return [r.id, hashes[i]]; })]), Utilities.Charset.UTF_8)
-    .map(function (b) { return ('0' + (b & 255).toString(16)).slice(-2); }).join('');
+    .map(function (b) { return ('0' + (b & 255).toString(16)).slice(-2); }).join('') + (pieces ? 'p' : '');
   return { rows: rows, dueAt: dueAt, dueSums: dueSums, dueTotal: dueTotal, hashes: hashes, filters: filters, from: data.from, to: data.to, total: data.total,
            outletIds: ids, names: names, title: title, code: code, listSig: listSig };
 }
 
+/**
+ * Cuts the list into pieces of about PDF_PIECE_PHOTOS photos: [{no, from, end, photos}]. A day stays together when it
+ * can, and the unpaid bills start a new piece, so that a new entry changes as few pieces as possible.
+ */
+function pdfPlan_(job) {
+  var plan = [], at = 0, n = job.rows.length;
+  while (at < n) {
+    var stop = at < job.dueAt ? job.dueAt : n, end = at, count = 0;
+    while (end < stop) {
+      var c = pdfUrls_(job.rows[end]).length;
+      if (end > at && (count + c > PDF_PIECE_PHOTOS || end - at >= PDF_MAX_ENTRIES)) break;
+      count += c;
+      end++;
+    }
+    end = pdfCut_(job, at, end);
+    count = 0;
+    for (var i = at; i < end; i++) count += pdfUrls_(job.rows[i]).length;
+    plan.push({ no: plan.length + 1, from: at, end: end, photos: count });
+    at = end;
+  }
+  return plan;
+}
+
+function pdfPieceRun_(job, piece, from, end) {
+  var n = job.rows.length;
+  return { outlets: job.outletIds, entries: end - from, photos: 0, failed: 0, skipped: 0, offset: from, next: end < n ? end : null, total: n,
+           from: '', to: '', part: piece.no, piece: true, pieceNext: end < piece.end ? end : null };
+}
+
+/** Fingerprint of everything printed in a piece: its page text with the photo links in place of the photos. */
+function pdfContentSig_(job, piece) {
+  var got = job.rows.slice(piece.from, piece.end).map(function (r) {
+    return pdfUrls_(r).map(function (p) { return { label: p[0], url: p[1], mime: 'image/jpeg', data: p[1] }; });
+  });
+  return textHash_(PDF_LAYOUT + pdfHtml_(job, pdfPieceRun_(job, piece, piece.from, piece.end), got)) + textHash_(JSON.stringify(got) + job.outletIds.join());
+}
+
+/** A piece with exactly this content made for an earlier list: noted for this list too, and handed out again. */
+function pdfReuseContent_(job, piece, sig, user, skip) {
+  var recs = readAll_('PDF_Log').filter(function (l) {
+    return String(l.Content) === piece.content && String(l.Status_Skipped) !== PDF_SKIP_DELETED && !pdfFilters_(l).run.failed;
+  });
+  var rec = recs[recs.length - 1], file = rec && pdfFile_(rec);
+  if (!file) return null;
+  var run = pdfPieceRun_(job, piece, piece.from, piece.end), perOutlet = {}, old = pdfFilters_(rec).run;
+  run.photos = Number(old.photos) || 0;
+  job.rows.slice(piece.from, piece.end).forEach(function (r) {
+    var o = perOutlet[r.outletId] = perOutlet[r.outletId] || { entries: 0, photos: 0 };
+    o.entries++;
+    if (!run.from || r.date < run.from) run.from = r.date;
+    if (r.date > run.to) run.to = r.date;
+  });
+  recs.forEach(function (l) {
+    if (String(l.Sig) === String(rec.Sig) && perOutlet[l.Outlet_ID]) perOutlet[l.Outlet_ID].photos = Number(l.Photos) || 0;
+  });
+  pdfNote_(job, run, perOutlet, file, String(rec.PDF_ID), sig, piece.content, user);
+  return pdfResult_(file, String(rec.PDF_ID), run, job.listSig, true, skip);
+}
+
+/** Writes the PDF_Log rows of one PDF, one per outlet in it. */
+function pdfNote_(job, run, perOutlet, file, pdfId, sig, content, user) {
+  var days = pdfDayMarks_(job, run.offset, run.offset + run.entries), filters = {};
+  Object.keys(job.filters).forEach(function (k) { filters[k] = job.filters[k]; });
+  filters.run = run;   // what a later openPdf / reuse has to answer
+  job.outletIds.forEach(function (id) {
+    if (!perOutlet[id]) return;
+    appendObj_('PDF_Log', { PDF_ID: pdfId, Created_At: nowStamp_(), Created_By: String(user.Name) + ' (' + user.Username + ')',
+      Outlet_ID: id, Outlet_Name: job.names[id], From: run.from, To: run.to, Filters: JSON.stringify(filters),
+      Entries: perOutlet[id].entries, Photos: perOutlet[id].photos, Part: run.part, File_ID: file.getId(), File_Name: file.getName(),
+      Sig: sig, Days: JSON.stringify(days[id]), Status_Skipped: job.filters.status === 'cancelled' ? PDF_SKIP_CANCELLED : '', Content: content || '' });
+  });
+}
+
 /** Collects the photos of one part, makes the PDF, saves it in Drive and writes PDF_Log. */
-function pdfMake_(job, offset, sig, started, user, noData) {
+function pdfMake_(job, offset, sig, started, user, skip, piece) {
   var rows = job.rows, n = rows.length;
   // Where this part ends going by the number of photos and entries (an entry is never split) …
-  var end = offset, count = 0;
-  while (end < n) {
+  var end = piece ? piece.end : offset, count = 0;
+  while (!piece && end < n) {
     var c = pdfUrls_(rows[end]).length;
     if (end > offset && (count + c > PDF_MAX_PHOTOS || end - offset >= PDF_MAX_ENTRIES)) break;
     count += c;
     end++;
   }
-  end = pdfCut_(job, offset, end);
+  if (!piece) end = pdfCut_(job, offset, end);
   // … or sooner, when the photos turn out big or Drive is slow.
   var got = [], bytes = 0, i;
   for (i = offset; i < end; i++) {
@@ -1277,10 +1380,10 @@ function pdfMake_(job, offset, sig, started, user, noData) {
     bytes += size;
     got.push(pics);
   }
-  if (i < end) end = pdfCut_(job, offset, i);
+  if (i < end) end = piece ? i : pdfCut_(job, offset, i);
   got = got.slice(0, end - offset);
 
-  var run = { outlets: job.outletIds, entries: end - offset, photos: 0, failed: 0, skipped: 0, offset: offset,
+  var run = piece ? pdfPieceRun_(job, piece, offset, end) : { outlets: job.outletIds, entries: end - offset, photos: 0, failed: 0, skipped: 0, offset: offset,
               next: end < n ? end : null, total: n, from: '', to: '', part: pdfPartNo_(job.listSig, offset) };
   var perOutlet = {};
   for (i = offset; i < end; i++) {
@@ -1293,29 +1396,19 @@ function pdfMake_(job, offset, sig, started, user, noData) {
     if (!run.from || r.date < run.from) run.from = r.date;
     if (r.date > run.to) run.to = r.date;
   }
-  for (i = end; i < n; i++) run.skipped += pdfUrls_(rows[i]).length;
+  for (i = end; i < n && !piece; i++) run.skipped += pdfUrls_(rows[i]).length;
   // App versions that do not know about parts show "N left out": it must not be 0 while entries are missing.
-  if (run.next !== null && !run.skipped) run.skipped = n - end;
+  if (!piece && run.next !== null && !run.skipped) run.skipped = n - end;
 
   var html = pdfHtml_(job, run, got);
   var file = subFolder_(rootPhotoFolder_(), 'Exports')
     .createFile(Utilities.newBlob(html, 'text/html', 'photos.html').getAs('application/pdf').setName(pdfName_(job, run)));
 
   var pdfId = 'PDF-' + fmtDate_(new Date()).replace(/-/g, '') + '-' + randomString_(8);
-  var days = pdfDayMarks_(job, offset, end);
-  var filters = {};
-  Object.keys(job.filters).forEach(function (k) { filters[k] = job.filters[k]; });
-  filters.run = run;   // what a later openPdf / reuse has to answer
-  job.outletIds.forEach(function (id) {
-    if (!perOutlet[id]) return;
-    appendObj_('PDF_Log', { PDF_ID: pdfId, Created_At: nowStamp_(), Created_By: String(user.Name) + ' (' + user.Username + ')',
-      Outlet_ID: id, Outlet_Name: job.names[id], From: run.from, To: run.to, Filters: JSON.stringify(filters),
-      Entries: perOutlet[id].entries, Photos: perOutlet[id].photos, Part: run.part, File_ID: file.getId(), File_Name: file.getName(),
-      Sig: sig, Days: JSON.stringify(days[id]), Status_Skipped: job.filters.status === 'cancelled' ? PDF_SKIP_CANCELLED : '' });
-  });
+  pdfNote_(job, run, perOutlet, file, pdfId, sig, piece && !run.failed && run.pieceNext === null ? piece.content : '', user);
   SpreadsheetApp.flush();
   log_('INFO', 'photosPdf', user.Username, 'Made ' + file.getName() + ' (' + run.photos + ' photos)', file.getUrl());
-  return pdfResult_(file, pdfId, run, job.listSig, false, noData);
+  return pdfResult_(file, pdfId, run, job.listSig, false, skip);
 }
 
 /** Ends a date-wise part at the start of a day when it can, so a day is not spread over two parts. Unpaid bills are not in date order. */
@@ -1344,12 +1437,14 @@ function pdfName_(job, run) {
     (run.offset || run.next !== null ? ' part ' + run.part : '')).replace(/[\\\/:*?"<>|\r\n]+/g, '-') + '.pdf';
 }
 
-/** The app shows the PDF itself, so staff without access to the owner's Drive can open it too. noData: only made, not shown now. */
-function pdfResult_(file, pdfId, run, listSig, cached, noData) {
+/** The app shows the PDF itself, so staff without access to the owner's Drive can open it too. skip: true = send no bytes; a list = PDFs the phone still has. */
+function pdfResult_(file, pdfId, run, listSig, cached, skip) {
   var out = { id: pdfId, url: file.getUrl(), name: file.getName(), photos: run.photos, skipped: run.skipped, failed: run.failed,
               entries: run.entries, cached: !!cached, part: run.part, offset: run.offset, nextOffset: run.next,
               totalEntries: run.total, from: run.from, to: run.to, listSig: listSig };
-  if (!noData && file.getSize() <= PDF_INLINE_MAX) out.data = Utilities.base64Encode(file.getBlob().getBytes());
+  if (run.piece) out.pieceNext = run.pieceNext === undefined ? null : run.pieceNext;
+  if (Array.isArray(skip)) skip = skip.indexOf(pdfId) !== -1;
+  if (!skip && file.getSize() <= PDF_INLINE_MAX) out.data = Utilities.base64Encode(file.getBlob().getBytes());
   return out;
 }
 
@@ -1512,7 +1607,7 @@ function pdfNoPhotoHtml_(job, list, due) {
 /** The whole document. Plain tables and fixed sizes only: Google's converter knows little CSS. */
 function pdfHtml_(job, run, got) {
   var rows = job.rows.slice(run.offset, run.offset + run.entries);
-  var several = run.offset > 0 || run.next !== null;
+  var several = !run.piece && (run.offset > 0 || run.next !== null);     // pieces are joined: together they are one PDF
   var partTotal = 0;
   rows.forEach(function (r) { partTotal += r.amount; });
   var f = job.filters;
@@ -1522,8 +1617,9 @@ function pdfHtml_(job, run, got) {
   var sum = several ? 'Part ' + run.part + ': entries ' + (run.offset + 1) + '–' + (run.offset + run.entries) + ' of ' + run.total + ', ' + pdfMoney_(partTotal) +
       ' · All entries ' + pdfMoney_(job.total) + (run.next !== null ? ' · Continues in part ' + (run.part + 1) : '')
     : run.total + (run.total === 1 ? ' entry' : ' entries') + ' · Total ' + pdfMoney_(job.total);
-  var top = '<div class="title">' + pdfText_(job.title) + '</div><div class="top">' + pdfText_(what) + '<br>' + pdfText_(sum) + '</div>';
-  var topH = 8 + 22 * pdfLines_(job.title, 50) + 15 * (pdfLines_(what, 80) + pdfLines_(sum, 80));
+  var titled = !run.piece || run.offset === 0;
+  var top = !titled ? '' : '<div class="title">' + pdfText_(job.title) + '</div><div class="top">' + pdfText_(what) + '<br>' + pdfText_(sum) + '</div>';
+  var topH = !titled ? 0 : 8 + 22 * pdfLines_(job.title, 50) + 15 * (pdfLines_(what, 80) + pdfLines_(sum, 80));
   var blocks = [], none = [], dueNone = [], dueStarted = run.offset > job.dueAt;
   rows.forEach(function (r, i) {
     var due = run.offset + i >= job.dueAt;
@@ -1531,7 +1627,7 @@ function pdfHtml_(job, run, got) {
     if (!got[i].length) { (due ? dueNone : none).push(r); return; }
     var above = blocks.length ? 0 : topH, head = '';
     if (due) { head = pdfDueHead_(job, r, !dueStarted); above += pdfDueHeadH_(r, !dueStarted); dueStarted = true; }
-    blocks.push(head + pdfPageHtml_(job, r, got[i], above, !blocks.length));
+    blocks.push(head + pdfPageHtml_(job, r, got[i], above, titled && !blocks.length));
   });
   if (none.length) blocks.push(pdfNoPhotoHtml_(job, none));
   if (dueNone.length) blocks.push(pdfNoPhotoHtml_(job, dueNone, true));
@@ -1629,7 +1725,7 @@ function pdfFile_(rec) {
 }
 
 /** The PDF already made for exactly this list and part, or null. */
-function pdfReuse_(sig, noData) {
+function pdfReuse_(sig, skip) {
   var recs = readAll_('PDF_Log').filter(function (l) { return String(l.Sig) === sig && String(l.Status_Skipped) !== PDF_SKIP_DELETED; });
   var seen = {};
   for (var i = recs.length - 1; i >= 0; i--) {
@@ -1639,7 +1735,7 @@ function pdfReuse_(sig, noData) {
     // A photo could not be opened then: good enough for a double tap, but later it is worth trying again.
     if (run.failed && Date.now() - new Date(String(rec.Created_At).replace(' ', 'T') + '+05:30').getTime() > 10 * 60 * 1000) continue;
     var file = pdfFile_(rec);
-    if (file) return pdfResult_(file, String(rec.PDF_ID), run, sig.split('.')[0], true, noData);
+    if (file) return pdfResult_(file, String(rec.PDF_ID), run, sig.split('.')[0], true, skip);
   }
   return null;
 }
@@ -1698,6 +1794,7 @@ function pdfDays_(d, user) {
     delete f.run;
     pdfs.push({ id: String(l.PDF_ID), list: String(l.Sig).split('.')[0], createdAt: String(l.Created_At).replace(' ', 'T') + '+05:30', by: String(l.Created_By), from: String(l.From), to: String(l.To),
       filters: f, entries: Number(l.Entries) || 0, photos: Number(l.Photos) || 0, part: Number(l.Part) || 1, name: String(l.File_Name), canOpen: open });
+    if (run.piece) { pdfs[pdfs.length - 1].piece = true; pdfs[pdfs.length - 1].total = Number(run.total) || 0; pdfs[pdfs.length - 1].all = Number(run.entries) || 0; }
     if (String(l.Status_Skipped)) return;
     var key = String(l.Sig).split('.')[0];
     var list = lists[key] = lists[key] || { whole: f.type === 'all' && f.status === 'all' && !f.vendor && !f.q, days: {} };

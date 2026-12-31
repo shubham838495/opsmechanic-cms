@@ -1222,6 +1222,47 @@ ok('PDF: unpaid bills in their own section, vendor then date wise with totals; v
   assert(!/npaid/.test(off) && /Vendor wise summary/.test(off));
 });
 
+ok('PDF in pieces: plan, every entry once, reads as one PDF; a new entry remakes only its piece', () => {
+  const x = pdfServer(), d = (n) => x.s.fmtDate_(new Date(Date.now() - n * 86400000));
+  x.s.PDF_PIECE_PHOTOS = 4;
+  for (let n = 5; n > 0; n--) { x.voucher(x.usn, d(n)); x.voucher(x.usn, d(n), { photos: { voucher: pic(900, 1200) } }); }
+  const plain = [x.bill(x.usn, d(5), { vendor: 'Gas' }), x.bill(x.usn, d(4), { vendor: 'Ice' })];
+  const due = x.bill(x.usn, d(3), { vendor: 'Alpha', photos: { bill: pic(900, 1200) } });
+  const q = { outletId: x.usn, from: d(5), to: today };
+  const all = () => {
+    const plan = x.good('photosPdf', Object.assign({ plan: true }, q));
+    const got = plan.pieces.map((p, i) => x.good('photosPdf', Object.assign({ piece: i + 1, listSig: plan.listSig, have: [] }, q)));
+    return { plan, got, html: got.map((r) => x.html(r)) };
+  };
+  const a = all(), text = a.html.join('');
+  assert(a.plan.pieces.length >= 4 && !a.plan.data && / to .*\.pdf$/.test(a.plan.name) && !/part/.test(a.plan.name));
+  assert.deepStrictEqual(printed(text).slice().sort(), x.good('accounts', q).rows.map((r) => r.id).sort());
+  assert.deepStrictEqual(printed(text).slice(-3), [due].concat(plain));
+  assert.strictEqual(text.match(/class="title"/g).length, 1);
+  assert.strictEqual(text.match(/Vendor wise summary/g).length, 1);
+  assert(!/Part \d|Continues/.test(text) && a.got.every((r) => r.data && r.pieceNext === null));
+  assert(['1', '2', '3', '4', '5'].every((n) => x.day(x.usn, d(n)).state === 'made'));
+  // The same again: nothing is made, and a phone that still has the files gets no bytes.
+  const files = x.files().length;
+  const have = a.got.map((r) => r.id);
+  assert(x.good('photosPdf', Object.assign({ piece: 1, listSig: a.plan.listSig, have }, q)).data === undefined);
+  // A new entry today: only the first piece (total), the piece it is in and the last one (summary) are made.
+  x.voucher(x.usn, today);
+  assert.strictEqual(x.call('photosPdf', Object.assign({ piece: 1, listSig: a.plan.listSig }, q)).code, 'VALIDATION');
+  const b = all();
+  assert(b.got.some((r) => r.cached && have.includes(r.id)));
+  assert(x.files().length - files <= 3, 'made again: ' + (x.files().length - files));
+  assert(['1', '2', '3', '4', '5', '0'].every((n) => x.day(x.usn, d(n)).state === 'made'), 'reused pieces count for the new list');
+  const listed = x.good('pdfDays', { outletId: x.usn, month: d(1).slice(0, 7) }).pdfs.filter((p) => p.list === b.plan.listSig);
+  assert(listed.length && listed.every((p) => p.piece && p.total === b.plan.totalEntries));
+  assert.strictEqual(x.call('photosPdf', Object.assign({ piece: 99, listSig: b.plan.listSig }, q)).code, 'VALIDATION');
+  // A piece that is too heavy goes on where it stopped.
+  x.edit(due, { Amount_INR: 77 });
+  x.s.PDF_MAX_BYTES = 10;
+  const p = x.good('photosPdf', Object.assign({ plan: true }, q)), one = x.good('photosPdf', Object.assign({ piece: 1, listSig: p.listSig }, q));
+  assert(one.pieceNext > 0 && x.good('photosPdf', Object.assign({ piece: 1, listSig: p.listSig, offset: one.pieceNext }, q)).entries > 0);
+});
+
 ok('PDF days: none → made → changed → made; partial with a filter; cancelled lists do not count', () => {
   const x = pdfServer();
   const a = x.voucher(x.usn, today), c = x.bill(x.usn, today);

@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.7.2';
+  var APP_VERSION = '1.8.0';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -467,19 +467,21 @@
   /** One line for each PDF in the background: tap to see it. */
   function pdfStrip() {
     var el = document.getElementById('pdfBg'), bg = pdfViews.filter(function (v) { return v.hidden(); });
+    var update = upd.waiting && !pdfWorking() && !document.getElementById('loginForm');
     if (!el) {
-      if (!bg.length) return;
+      if (!bg.length && !update) return;
       el = document.createElement('div');
       el.id = 'pdfBg';
       document.body.appendChild(el);
     }
-    document.body.classList.toggle('has-pdfbg', !!bg.length);
-    if (!bg.length) { el.remove(); return; }
-    el.innerHTML = bg.map(function (v, i) {
+    document.body.classList.toggle('has-pdfbg', !!bg.length || update);
+    if (!bg.length && !update) { el.remove(); return; }
+    el.innerHTML = (update ? '<div class="pdfbg-row"><button type="button" data-upd>⬆️ <span>New version ready — tap to update</span></button></div>' : '') + bg.map(function (v, i) {
       return '<div class="pdfbg-row ' + v.state() + '"><button type="button" data-bg="' + i + '">' +
         (v.working() ? '<span class="spin"></span>' : v.state() === 'bad' ? '⚠️ ' : '📄 ') + '<span>' + esc(v.working() ? v.text() : v.state() === 'bad' ? 'PDF not finished — tap to see' : 'PDF ready — tap to open') + '</span></button>' +
         (v.working() ? '' : '<button type="button" data-bgx="' + i + '" aria-label="Dismiss">✕</button>') + '</div>';
     }).join('');
+    if (update) el.querySelector('[data-upd]').onclick = updateNow;
     el.querySelectorAll('[data-bg]').forEach(function (b) { b.onclick = function () { bg[Number(b.dataset.bg)].show(); }; });
     el.querySelectorAll('[data-bgx]').forEach(function (b) { b.onclick = function () { bg[Number(b.dataset.bgx)].close(); }; });
   }
@@ -539,6 +541,7 @@
       if (opts.after) opts.after();
     }
     function infoOf(r) {
+      if (r.note) return r.note;
       var isPart = r.from && r.to && (r.nextOffset || r.offset);   // a part covers only some of the dates asked for
       return (isPart ? r.from + (r.to !== r.from ? ' to ' + r.to : '') + ' · ' : '') + r.photos + ' photos · ' + r.entries + ' entries' + (r.cached ? ' · instant (already made)' : '') +
         (Number(r.failed) > 0 ? ' · ' + r.failed + (Number(r.failed) === 1 ? ' photo' : ' photos') + ' could not be opened' : '') +
@@ -586,7 +589,7 @@
       state: function () { return working ? 'busy' : bad ? 'bad' : 'ready'; },
       text: function () { return label; },
       show: function () { if (closed) return; ov.hidden = false; pdfStrip(); xBtn.focus(); },
-      step: function (text) { label = text; t0 = Date.now(); tick(); if (ov.hidden) pdfStrip(); },
+      step: function (text, sameTimer) { label = text; if (!sameTimer) t0 = Date.now(); tick(); if (ov.hidden) pdfStrip(); },
       part: function (r, name) {
         if (closed) return;
         var p = { i: parts.length, name: r.name || 'photos.pdf', link: r.url, info: infoOf(r) };
@@ -602,7 +605,7 @@
         bindShare();
       },
       note: function (text, r) { if (!closed) addRow('<b><span class="pdfv-ok">✓</span> ' + esc(text) + '</b><p class="muted">' + esc(infoOf(r)) + '</p>'); },
-      finish: function (text) {
+      finish: function (text, joined) {
         if (closed) return;
         stop();
         if (ov.hidden) { toast('PDF ready'); if (opts.after) opts.after(); }
@@ -614,7 +617,7 @@
           bindShare();
         } else if (text) {
           list.insertAdjacentHTML('afterbegin', '<p class="banner ok" role="status">' + esc(text) + '</p>');
-          if (parts.length > 1) joinParts();
+          if (parts.length > 1 && !joined) joinParts();
         }
       },
       done: function (r) {
@@ -720,9 +723,17 @@
       job.view.step(stepText());
       var req = Object.assign({}, steps[at].req);
       if (offset) { req.offset = offset; if (listSig) req.listSig = listSig; }   // listSig: the server refuses a part of a list that changed
+      var asPieces = keep && !offset && steps.length === 1;
+      if (asPieces) req.plan = true;   // a server that can make it in pieces answers with the plan; an older one just makes part 1
       if (!keep) req.noData = true;   // the files are not shown now: a server that knows this flag sends no bytes
       OM.api.call('photosPdf', req, { timeoutMs: 330000 }).then(function (r) {
         retried = false;
+        if (asPieces && r.pieces) {
+          return pdfPieces(job.view, steps[0].req, r).then(function () {
+            end();
+            pdfDone[sig] = job.view;
+          });
+        }
         markDirty();   // the PDF record and the dashboard count of pending days are out of date now
         var more = Number(r.nextOffset) > offset ? Number(r.nextOffset) : 0;
         var label = more && keep && part === 1 ? 'Part 1' : name();
@@ -743,6 +754,7 @@
         retried = false;
         end();
         // The list changed between two parts: the same offset would be refused again and again, so start over.
+        if (!offset && /first part/i.test(e.message || '') && !job.again) { job.again = pdfJobs[sig] = job; next(); return; }     // pieces already made are used again
         if (offset && /first part/i.test(e.message || '')) {
           job.view.fail(e, function () { job.view.close(); pdfProgress.make(title, steps.slice(at), opts); }, 'Make again from the first part');
         } else job.view.fail(e, function () { pdfJobs[sig] = job; next(); });
@@ -753,8 +765,116 @@
 
   pdfProgress.join = joinPdfs;      // for the tests
 
+  /** Runs fn(0…n-1), a few at a time. Stops at the first error. */
+  function pool(n, width, fn) {
+    var at = 0;
+    function lane() { return at < n ? Promise.resolve(fn(at++)).then(lane, function (e) { at = n; throw e; }) : Promise.resolve(); }
+    var lanes = [];
+    for (var i = 0; i < Math.min(width, n); i++) lanes.push(lane());
+    return Promise.all(lanes);
+  }
+
+  var PDF_LANES = 6;      // Google runs at most 30 calls at once for everybody together
+
+  /** Makes a list from the server's plan: pieces side by side, those still on this phone without a download, then one file. */
+  function pdfPieces(view, req, plan) {
+    var n = plan.pieces.length, got = [], ready = 0, whole = 'L' + plan.listSig, stopped = {};
+    var info = { id: whole, name: plan.name, photos: 0, entries: plan.totalEntries, failed: 0 };
+    function check() { if (view.closed()) throw stopped; }
+    function say() { view.step(n === 1 ? 'Making PDF…' : 'Making PDF: ' + ready + ' of ' + n + ' parts ready…', true); }
+    function ask(i, offset, tries) {
+      check();
+      return OM.db.get('cache', 'pdfIndex').catch(function () {}).then(function (index) {
+        var mine = pdfKey('');
+        var have = (index || []).filter(function (x) { return x.key.indexOf(mine) === 0; }).map(function (x) { return x.key.slice(mine.length); });
+        return OM.api.call('photosPdf', Object.assign({}, req, { piece: i + 1, listSig: plan.listSig, have: have }, offset ? { offset: offset } : {}), { timeoutMs: 330000 });
+      }).then(function (r) { return pdfBlob(r).then(function (file) {
+        got[i].push(file);
+        info.photos += Number(r.photos) || 0; info.failed += Number(r.failed) || 0;
+        if (r.pieceNext) return ask(i, r.pieceNext, 0);
+      }); }).catch(function (e) {
+        // Lost connection, or Google was busy for a moment: this piece again, the others go on.
+        if (e === stopped || (e instanceof OM.api.ApiError && !/try again/i.test(e.message)) || tries >= 2) throw e;
+        return new Promise(function (ok) { setTimeout(ok, 3000 * (tries + 1)); }).then(function () { return ask(i, offset, tries + 1); });
+      });
+    }
+    say();
+    return savedPdf(whole).then(function (saved) {
+      if (saved) { view.done(saved); return; }
+      if (n > 1) loadPdfLib().catch(function () {});     // meanwhile
+      return pool(n, PDF_LANES, function (i) {
+        got[i] = [];
+        return ask(i, 0, 0).then(function () { ready++; say(); });
+      }).then(function () {
+        markDirty();
+        check();
+        return pdfShowJoined(view, Array.prototype.concat.apply([], got), info);
+      });
+    }).catch(function (e) { if (e !== stopped) throw e; markDirty(); });
+  }
+
+  /** The file of an answer: its bytes, or the copy on this phone (the server was told about it and sent none). */
+  function pdfBlob(r) {
+    if (r.data) {
+      var file = new File(pdfBytes(r.data), r.name || 'photos.pdf', { type: 'application/pdf' });
+      r.data = null;
+      savePdf(r, file);
+      return Promise.resolve(file);
+    }
+    return savedPdf(r.id).then(function (s) {
+      if (s) return s.file;
+      return OM.api.call('openPdf', { id: r.id }, { timeoutMs: 180000 }).then(function (x) {
+        if (!x.data) throw new Error('This PDF is too big to show here. Pick fewer days.');
+        return pdfBlob(x);
+      });
+    });
+  }
+
+  /** Pieces in order → one PDF, kept on the phone. More than JOIN_MAX, or no joiner: shown in parts. */
+  function pdfShowJoined(view, files, info) {
+    if (files.length === 1) { savePdf(info, files[0]); view.done(Object.assign({ file: files[0] }, info)); return; }
+    var groups = [], size = 0;
+    files.forEach(function (f) {
+      if (!groups.length || size + f.size > JOIN_MAX) { groups.push([]); size = 0; }
+      groups[groups.length - 1].push(f); size += f.size;
+    });
+    view.step('Joining into one PDF…', true);
+    var out = [];
+    return groups.reduce(function (p, g) {
+      return p.then(function () { return joinPdfs(g); }).then(function (bytes) { out.push(new File([bytes], info.name, { type: 'application/pdf' })); });
+    }, Promise.resolve()).catch(function () { out = files; }).then(function () {
+      if (out.length === 1) { savePdf(info, out[0]); view.done(Object.assign({ file: out[0] }, info)); return; }
+      out.forEach(function (f, i) {
+        view.part({ file: f, name: info.name.replace(/\.pdf$/, ' part ' + (i + 1) + '.pdf'), note: 'Part ' + (i + 1) + ' of ' + out.length }, 'Part ' + (i + 1));
+      });
+      view.finish('All ' + out.length + ' parts are ready. Open or share each one.', true);
+    });
+  }
+
+  /** Opens a PDF that was made in pieces: {list, ids, name, photos, entries} from the PDF record. */
+  pdfProgress.openPieces = function (p, title, onRefused) {
+    var key = 'L' + p.list;
+    if (pdfJobs[key]) { pdfJobs[key].show(); return; }
+    var v = pdfJobs[key] = pdfProgress(title, { wait: 'Getting the saved PDF from Drive.' }), got = [], ready = 0;
+    v.step('Opening PDF…');
+    savedPdf(key).then(function (s) {
+      if (s) { v.done(s); return; }
+      loadPdfLib().catch(function () {});
+      return pool(p.ids.length, PDF_LANES, function (i) {
+        if (v.closed()) return;
+        return pdfBlob({ id: p.ids[i] }).then(function (f) { got[i] = f; v.step('Opening PDF: ' + (++ready) + ' of ' + p.ids.length + ' parts…', true); });
+      }).then(function () {
+        if (!v.closed()) return pdfShowJoined(v, got, { id: key, name: p.name, photos: p.photos, entries: p.entries });
+      });
+    }).then(function () { delete pdfJobs[key]; }, function (e) {
+      delete pdfJobs[key];
+      if (!v.closed()) v.fail(e);
+      if (e instanceof OM.api.ApiError && e.code !== 'AUTH') { markDirty(); if (onRefused) onRefused(); }
+    });
+  };
+
   // The last PDFs stay on this phone (per user), so opening one again needs no download.
-  var PDF_KEEP = 8, PDF_KEEP_BYTES = 60 * 1048576, pdfSaving = Promise.resolve();
+  var PDF_KEEP = 60, PDF_KEEP_BYTES = 120 * 1048576, pdfSaving = Promise.resolve();
   function pdfKey(id) { return 'pdf_' + state.boot.user.id + '_' + id; }
   function savePdf(r, file) {
     if (!r.id || !state.boot || file.size > PDF_KEEP_BYTES) return;
@@ -771,7 +891,12 @@
           return false;
         });
       }).then(function () { return Promise.all(drop.map(function (k) { return OM.db.del('cache', k); })); });
-    }).catch(function () { /* phone full: it is downloaded again next time */ });
+    }).catch(function () {
+      // Phone full: entries waiting for upload need the room more. PDFs are downloaded again when needed.
+      return OM.db.get('cache', 'pdfIndex').then(function (list) {
+        return Promise.all((list || []).map(function (x) { return x.key; }).concat(key, 'pdfIndex').map(function (k) { return OM.db.del('cache', k); }));
+      }).catch(function () {});
+    });
   }
   function savedPdf(id) {
     return OM.db.get('cache', pdfKey(id)).then(function (x) { return x && x.file && x.file.size ? Object.assign({}, x.meta, { file: x.file }) : null; }).catch(function () { return null; });
@@ -2199,7 +2324,16 @@
         '<a class="btn light" href="#/admin/settings">⚙ Settings & share link</a></div>' : '') +
       '<div class="card"><button class="btn light" id="refresh">↻ Refresh outlets & lists</button>' +
       '<button class="btn danger" id="logout">Log out</button>' +
-      '<p class="muted center">Version ' + APP_VERSION + '</p></div>';
+      '<p class="muted center">Version ' + APP_VERSION + '</p><button class="btn light" id="updCheck">⬆️ Check for a new version</button></div>';
+    document.getElementById('updCheck').onclick = function (ev) {
+      var b = ev.target;
+      if (!navigator.onLine) { toast('No internet right now', true); return; }
+      busy(b, true, 'Checking…');
+      checkUpdate(true).then(function (found) {
+        busy(b, false);
+        if (!found) toast('This is the newest version ✓'); else if (upd.reg.waiting || upd.reloadDue) updateNow(); else toast('Downloading the new version…');
+      });
+    };
     document.getElementById('logout').onclick = function () { logout(false); };
     document.getElementById('refresh').onclick = function (ev) {
       busy(ev.target, true, 'Refreshing…');
@@ -2506,7 +2640,7 @@
    * The service worker keeps each version whole and waits. The page switches at a safe moment: no form, camera,
    * sheet or PDF open, nothing typed, nothing uploading. Then it reloads once.
    */
-  var upd = { reg: null, ready: false, asked: 0, hadWorker: false, reloadDue: false, told: false, checked: Date.now(), typedOn: null };
+  var upd = { reg: null, ready: false, asked: 0, hadWorker: false, reloadDue: false, checked: Date.now(), typedOn: null, waiting: false };
   function safeToReload() {
     return !busyScreen() && !pdfWorking() && !OM.sync.busy() && upd.typedOn !== location.hash &&
       !/^(INPUT|SELECT|TEXTAREA)$/.test((document.activeElement || {}).tagName || '');
@@ -2525,9 +2659,10 @@
     if (state.sessionEnded && !busyScreen()) return showLogin();
     if (!upd.ready && !upd.reloadDue) return;
     if (!safeToReload() || reloadedLately()) {
-      if (!upd.told && busyScreen()) { upd.told = true; toast('New version ready. It opens after you finish here.'); }
+      if (!upd.waiting && !reloadedLately()) { upd.waiting = true; pdfStrip(); }      // offers "tap to update"
       return;
     }
+    if (upd.waiting) { upd.waiting = false; pdfStrip(); }
     if (upd.reloadDue) {
       upd.reloadDue = false;
       tabNote('omReloaded', String(Date.now()));
@@ -2539,10 +2674,41 @@
       upd.reg.waiting.postMessage('skipWaiting');      // → controllerchange → reload
     }
   }
-  function checkUpdate() {
-    if (!upd.reg || !navigator.onLine || Date.now() - upd.checked < 30 * 60000) return;
+  /** The user asked for it: now, whatever is open. A half-filled form is kept as a draft. */
+  function updateNow() {
+    toast('Updating the app…');
+    tabNote('omReloaded', String(Date.now()));
+    tabNote('omUpdated', '1');
+    if (upd.reg && upd.reg.waiting) {
+      upd.hadWorker = true;
+      navigator.serviceWorker.addEventListener('controllerchange', function () { location.reload(); });
+      upd.reg.waiting.postMessage('skipWaiting');
+      setTimeout(function () { location.reload(); }, 5000);
+    } else location.reload();
+  }
+  /**
+   * Looks for a new version, at most every 5 minutes. For some minutes after a release the network can still hand
+   * out the old sw.js under its plain address, so the version is read past every cache; if it is new, the
+   * service worker is registered under an address of its own. Resolves true when there is a new version.
+   */
+  function checkUpdate(now) {
+    if (!upd.reg || !navigator.onLine || (!now && Date.now() - upd.checked < 5 * 60000)) return Promise.resolve(false);
     upd.checked = Date.now();
-    upd.reg.update().catch(function () {});
+    return Promise.all([fetch('sw.js?t=' + Date.now(), { cache: 'no-store' }).then(function (r) { return r.ok ? r.text() : ''; }), caches.keys()]).then(function (r) {
+      var m = /VERSION = '(om-cms-v\d+)'/.exec(r[0]);
+      if (!m) return false;
+      if (r[1].indexOf(m[1]) !== -1) return !!(upd.reg.waiting || upd.reloadDue);
+      return navigator.serviceWorker.register('sw.js?v=' + m[1], { updateViaCache: 'none' }).then(function (reg) { follow(reg); return true; });
+    }).catch(function () { return false; });
+  }
+  /** Notices when a downloaded version is waiting. */
+  function follow(reg) {
+    function ready() { if (reg.waiting && navigator.serviceWorker.controller) { upd.ready = true; whenFree(); } }
+    function watch(w) { if (w) w.addEventListener('statechange', function () { if (w.state === 'installed') ready(); }); }
+    if (upd.reg !== reg) reg.addEventListener('updatefound', function () { watch(reg.installing); });
+    upd.reg = reg;
+    watch(reg.installing);
+    ready();
   }
   function watchUpdates() {
     var sw = navigator.serviceWorker;
@@ -2555,15 +2721,11 @@
     });
     document.addEventListener('input', function (e) { if ($app.contains(e.target)) upd.typedOn = location.hash; }, true);
     // updateViaCache none: always ask the server whether there is a new version.
-    sw.register('sw.js', { updateViaCache: 'none' }).then(function (reg) {
-      upd.reg = reg;
-      function ready() { if (reg.waiting && sw.controller) { upd.ready = true; whenFree(); } }
-      reg.addEventListener('updatefound', function () {
-        var w = reg.installing;
-        if (w) w.addEventListener('statechange', function () { if (w.state === 'installed') ready(); });
-      });
-      ready();
-      reg.update().catch(function () {});
+    sw.getRegistration().then(function (reg) {
+      return reg || sw.register('sw.js', { updateViaCache: 'none' });
+    }).then(function (reg) {
+      follow(reg);
+      if (upd.hadWorker) checkUpdate(true);
     }).catch(function (e) { console.warn('SW failed', e); });
     if (tabNote('omUpdated')) { tabNote('omUpdated', null); toast('App updated ✓'); }
   }

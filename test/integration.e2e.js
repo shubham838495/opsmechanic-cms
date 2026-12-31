@@ -62,12 +62,11 @@ const JPG = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP/////////////////////////////////
   console.log('  ✓ a new entry makes the day "changed"');
 
   // A long list: one photo pair per part.
-  g.PDF_MAX_PHOTOS = 4;
+  g.PDF_MAX_PHOTOS = 4; g.PDF_PIECE_PHOTOS = 4;
   const all = { outletId: oid, from: days[0], to: T, vendor: '', type: 'all', status: 'all', q: '', group: 'date' };
   await page.evaluate((r) => OM.ui.pdfProgress.make('Month', [{ label: 'x', req: r }], {}), all);
   await page.waitForSelector('text=/All \\d+ parts are ready/');
   // The mock's PDFs are not real ones: check the joiner with real PDFs of its own.
-  await page.waitForSelector('text=/Could not join|All parts in one PDF/', { timeout: 30000 });
   const joined = await page.evaluate(async () => {
     const make = async (n) => { const d = await PDFLib.PDFDocument.create(); for (let i = 0; i < n; i++) d.addPage(); return new File([await d.save()], 'x part ' + n + '.pdf'); };
     const all = await OM.ui.pdfProgress.join([await make(2), await make(3)]);
@@ -80,15 +79,37 @@ const JPG = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP/////////////////////////////////
   const parts = st.pdfs.filter((p) => p.list === st.pdfs[0].list);
   assert(parts.length > 1 && parts.every((p) => /T\d\d:\d\d.*\+05:30$/.test(p.createdAt)), JSON.stringify(parts));
   const got = call('openPdf', { id: parts[0].id }, token);
-  assert(got.data && got.nextOffset === null);
+  assert(got.data);
   const light = call('photosPdf', Object.assign({ noData: true }, all), token);
-  assert(light.cached && !light.data);
+  assert(!light.data && call('photosPdf', Object.assign({ noData: true }, all), token).cached);
   console.log('  ✓ long list made in ' + parts.length + ' parts, all days done, old part opens');
 
   await page.reload();
   await page.goto(APP + '/#/pdfs');
   await page.waitForSelector('.cal-list .item');
   await page.screenshot({ path: shots + '/int-pdfs.png', fullPage: true });
+  // With a real PDF in every piece: one file, listed once, and opened from the phone afterwards.
+  await page.evaluate(async () => {
+    const d = await PDFLib_(); const bytes = await d.save(); let s = ''; bytes.forEach((b) => { s += String.fromCharCode(b); });
+    const call = OM.api.call; window.asked = [];
+    OM.api.call = (a, q, o) => call.call(OM.api, a, q, o).then((r) => { if (a === 'photosPdf' || a === 'openPdf') { window.asked.push([a, !!r.data]); if (r.data) r.data = btoa(s); } return r; });
+    async function PDFLib_() { await new Promise((ok) => { const e = document.createElement('script'); e.src = 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js'; e.onload = ok; document.head.append(e); }); const p = await PDFLib.PDFDocument.create(); p.addPage(); return p; }
+    await OM.db.clear('cache');
+  });
+  const wholeRow = page.locator('[data-whole="' + parts[0].list + '"]');
+  await wholeRow.click();
+  await page.waitForSelector('.pdfv-tools');
+  assert.strictEqual(await page.evaluate(() => window.asked.every((x) => x[0] === 'openPdf')), true);
+  const opened = await page.evaluate(() => window.asked.length);
+  await page.click('.pdfv [data-x]'); await page.waitForTimeout(500);
+  await wholeRow.click(); await page.waitForSelector('.pdfv-tools');
+  assert.strictEqual(await page.evaluate(() => window.asked.length), opened, 'second time from the phone');
+  await page.click('.pdfv [data-x]');
+  await page.evaluate((r) => { window.asked.length = 0; OM.ui.pdfProgress.make('Month', [{ label: 'x', req: r }], {}); }, all);
+  await page.waitForSelector('.pdfv-tools');
+  assert.deepStrictEqual(await page.evaluate(() => window.asked), [['photosPdf', false]], 'unchanged list: only the plan is asked');
+  await page.click('.pdfv [data-x]');
+  console.log('  ✓ pieces joined into one PDF, listed once, reopened without a download');
   // Another phone uses the next booklet numbers: this phone must suggest the one after them.
   voucher(T, { bookletNo: '0457' });
   const suggests = (no) => page.waitForFunction((x) => { const e = document.getElementById('bookletNo'); return e && e.value === x; }, no, { timeout: 8000 });
