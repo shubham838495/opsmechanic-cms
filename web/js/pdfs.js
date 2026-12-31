@@ -67,7 +67,7 @@
     if (!o) { location.hash = '#/home'; return; }
     var now = ui.today().slice(0, 7);
     if (!month || month > now) month = now;
-    var m = month, months = [];
+    var m = month, months = [], rangeOf = {};       // dates typed for a range: kept when the page is redrawn
     for (var i = 0; i < 24; i++) months.push(addMonths(now, -i));
     if (months.indexOf(m) === -1) months.push(m);
     function live() { return me === seq && /^#\/pdfs/.test(location.hash) && !!document.getElementById('pdfOut'); }
@@ -121,7 +121,7 @@
       var runs = pendingRuns(d.days), pending = total - count.made;
       var lead = (new Date(m + '-01T00:00:00Z').getUTCDay() + 6) % 7;   // weeks start on Monday
       var last = new Date(Date.UTC(+m.slice(0, 4), +m.slice(5), 0)).getUTCDate();
-      var cells = '';
+      var cells = '', monthEnd = m + '-' + last;
       for (var b = 0; b < lead; b++) cells += '<i></i>';
       for (var n = 1; n <= last; n++) {
         var date = m + '-' + (n < 10 ? '0' : '') + n, x = byDate[date], isToday = date === ui.today();
@@ -140,6 +140,10 @@
           return '<span><i class="cal-d ' + s + '" aria-hidden="true">' + STATES[s].ic + '</i>' + STATES[s].name + '</span>'; }).join('') + '</div>' +
         (total ? '<p class="muted center cal-tip">Tap a day to open or make its PDF.</p>' : '') + '</div>' +
         (pending ? '<button type="button" class="btn accent" id="pdfAll">📄 Make PDF for ' + (pending === 1 ? 'the pending day' : 'all ' + pending + ' pending days') + '</button>' : '') +
+        (total ? '<form class="card" id="pdfRange"><h2>One PDF for a date range</h2>' +
+          '<div class="row"><div><label for="prFrom">From</label><input id="prFrom" type="date" required value="' + (rangeOf.from || m + '-01') + '" max="' + ui.today() + '"></div>' +
+          '<div><label for="prTo">To</label><input id="prTo" type="date" required value="' + (rangeOf.to || (monthEnd < ui.today() ? monthEnd : ui.today())) + '" max="' + ui.today() + '"></div></div>' +
+          '<button class="btn accent">📂 Open PDF for these dates</button></form>' : '') +
         '<div class="card list cal-list"><h2>PDFs already made</h2>' + (shown.length ? shown.map(function (p) {
           var f = filterText(p.filters);
           return '<div class="item"><div class="main"><b>' + esc(p.from && p.to ? range(p.from, p.to) : p.name) + (Number(p.part) > 1 || hasSibling(pdfs, p) ? ' · Part ' + esc(p.part || 1) : '') + '</b>' +
@@ -152,6 +156,17 @@
 
       el.querySelectorAll('[data-day]').forEach(function (b) { b.onclick = function () { sheet(byDate[b.dataset.day], pdfs, b); }; });
       el.querySelectorAll('[data-open]').forEach(function (b) { b.onclick = function () { openPdf(b.dataset.open, o.name + ' — ' + monthName(m)); }; });
+      var form = document.getElementById('pdfRange');
+      if (form) {
+        form.onchange = function () { rangeOf = { from: form.prFrom.value, to: form.prTo.value }; };
+        form.onsubmit = function (e) {
+          e.preventDefault();
+          var from = form.prFrom.value, to = form.prTo.value;
+          if (from > to) { ui.toast('"From" date is after "To" date.', true); return; }
+          if (!online()) return;
+          ui.pdfProgress.make(o.name + ' — ' + range(from, to), [{ label: range(from, to), req: request(o.id, from, to) }], { after: refresh });
+        };
+      }
       var more = document.getElementById('pdfMore');
       if (more) more.onclick = function () { showAll = true; draw(d, stale, offline); };
       var all = document.getElementById('pdfAll');

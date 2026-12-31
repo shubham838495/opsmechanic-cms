@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.7.1';
+  var APP_VERSION = '1.7.2';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -590,8 +590,9 @@
       part: function (r, name) {
         if (closed) return;
         var p = { i: parts.length, name: r.name || 'photos.pdf', link: r.url, info: infoOf(r) };
-        if (r.data) {
-          p.file = new File(pdfBytes(r.data), p.name, { type: 'application/pdf' });
+        if (r.data || r.file) {
+          p.file = new File(r.data ? pdfBytes(r.data) : [r.file], p.name, { type: 'application/pdf' });
+          if (r.data) savePdf(r, p.file);
           r.data = null;   // up to 33 MB of text: only the file itself is kept
           p.url = URL.createObjectURL(p.file);
           urls.push(p.url);
@@ -752,14 +753,39 @@
 
   pdfProgress.join = joinPdfs;      // for the tests
 
+  // The last PDFs stay on this phone (per user), so opening one again needs no download.
+  var PDF_KEEP = 8, PDF_KEEP_BYTES = 60 * 1048576, pdfSaving = Promise.resolve();
+  function pdfKey(id) { return 'pdf_' + state.boot.user.id + '_' + id; }
+  function savePdf(r, file) {
+    if (!r.id || !state.boot || file.size > PDF_KEEP_BYTES) return;
+    var key = pdfKey(r.id), meta = {};
+    ['id', 'url', 'name', 'photos', 'entries', 'skipped', 'failed', 'part', 'offset', 'nextOffset', 'from', 'to'].forEach(function (k) { meta[k] = r[k]; });
+    pdfSaving = pdfSaving.then(function () { return OM.db.put('cache', { meta: meta, file: new Blob([file], { type: 'application/pdf' }) }, key); }).then(function () {
+      var drop = [];
+      return OM.db.update('cache', 'pdfIndex', function (list) {
+        var size = 0;
+        return [{ key: key, size: file.size }].concat((list || []).filter(function (x) { return x.key !== key; })).filter(function (x, i) {
+          size += x.size;
+          if (i < PDF_KEEP && size <= PDF_KEEP_BYTES) return true;
+          drop.push(x.key);
+          return false;
+        });
+      }).then(function () { return Promise.all(drop.map(function (k) { return OM.db.del('cache', k); })); });
+    }).catch(function () { /* phone full: it is downloaded again next time */ });
+  }
+  function savedPdf(id) {
+    return OM.db.get('cache', pdfKey(id)).then(function (x) { return x && x.file && x.file.size ? Object.assign({}, x.meta, { file: x.file }) : null; }).catch(function () { return null; });
+  }
+
   /** Shows a PDF made earlier (id from the PDF record). */
   pdfProgress.open = function (id, title, onRefused) {
     if (pdfJobs[id]) { pdfJobs[id].show(); return; }
     var v = pdfJobs[id] = pdfProgress(title, { wait: 'Getting the saved PDF from Drive.' });
     v.step('Opening PDF…');
-    OM.api.call('openPdf', { id: id }, { timeoutMs: 180000 }).then(function (r) {
+    savedPdf(id).then(function (r) { return r || OM.api.call('openPdf', { id: id }, { timeoutMs: 180000 }); }).then(function (r) {
       delete pdfJobs[id];
       if (v.closed()) return;
+      r.id = id;
       r.cached = false;   // "instant (already made)" says nothing here
       v.done(r);
     }).catch(function (e) {

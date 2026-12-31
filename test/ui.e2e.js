@@ -353,6 +353,20 @@ function pdfDays(oid, month) {
     await page.waitForSelector('.pdfv >> text=PDF ready');
     assert.strictEqual(asked.pop().id, 'big2');
     await page.click('.pdfv [data-x]');
+    // Opened before on this phone: no download the second time.
+    asked.length = 0;
+    await page.click(`[data-day="${M}-02"]`); await page.click('.cal-sheet [data-open="big2"]');
+    await page.waitForSelector('.pdfv >> text=PDF ready');
+    assert.strictEqual(asked.length, 0, 'comes from the phone');
+    await page.click('.pdfv [data-x]');
+    // One PDF for a date range.
+    await page.fill('#prFrom', M + '-03'); await page.fill('#prTo', M + '-01'); await page.click('#pdfRange button');
+    await page.waitForSelector('#toast >> text=after');
+    await page.fill('#prFrom', M + '-01'); await page.fill('#prTo', M + '-03'); await page.click('#pdfRange button');
+    await page.waitForSelector('.pdfv >> text=PDF ready');
+    assert.deepStrictEqual(asked.map((d) => [d.from, d.to, d.type]), [[M + '-01', M + '-03', 'all']]);
+    await page.click('.pdfv [data-x]'); await wait(400);
+    await page.locator('#pdfRange').screenshot({ path: shots + '/ui-pdf-range.png' });
     // Deleted in Drive: say so and ask the calendar again; days and PDFs that cannot be opened have no Open button.
     gone = true;
     const asks = n('pdfDays').length;
