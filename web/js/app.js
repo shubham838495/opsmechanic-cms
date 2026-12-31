@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.6.0';
+  var APP_VERSION = '1.7.0';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -116,7 +116,7 @@
   /** A saved read younger than this, with no write since, is shown without calling the server (each call is 1–3 s). */
   var FRESH_MS = 60000;
   /** Calls that only read. Any other successful call changes data, so every saved read becomes out of date. */
-  var READ_ACTIONS = { bootstrap: 1, history: 1, imprest: 1, accounts: 1, getRecord: 1, listUsers: 1, photosPdf: 1, login: 1, buildImprestSheet: 1,
+  var READ_ACTIONS = { bootstrap: 1, history: 1, imprest: 1, accounts: 1, getRecord: 1, stock: 1, stockItems: 1, listUsers: 1, photosPdf: 1, login: 1, buildImprestSheet: 1,
     dashboard: 1, pdfDays: 1, openPdf: 1, clientError: 1 };
   state.dirtyAt = Date.now();   // copies saved before this app start are always refreshed once
   function markDirty() { state.dirtyAt = Date.now(); }
@@ -1335,7 +1335,7 @@
 
   // ───────────── uploads (outbox) ─────────────
 
-  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash', reimburse: 'Imprest received', attach: 'Photo added' };
+  var TYPE_LABEL = { voucher: 'Voucher', dueBill: 'Due bill', dailyCash: 'Daily cash', reimburse: 'Imprest received', attach: 'Photo added', stock: 'Stock count' };
 
   function viewUploads() {
     return OM.db.all('outbox').then(function (items) {
@@ -1359,7 +1359,7 @@
           (i.status === 'error' && !other ? '<button type="button" class="btn sm light" data-retry="' + id + '">Retry</button>' : '') +
           (i.status === 'error' ? '<button type="button" class="btn sm danger" data-del="' + id + '">Delete</button>' : '');
         return '<div class="item"><div class="main"><b>' + esc(TYPE_LABEL[i.type]) + (p.vendor ? ' · ' + esc(p.vendor) : '') + (p.label ? ' · ' + esc(p.label) : '') + '</b>' +
-          '<div class="sub">' + esc(p.date) + (p.bookletNo ? ' · Booklet ' + esc(p.bookletNo) : '') + ' · ' + pill + (i.serverId ? ' · ' + esc(i.serverId) : '') +
+          '<div class="sub">' + esc(p.date || String(p.createdAt).slice(0, 10)) + (p.bookletNo ? ' · Booklet ' + esc(p.bookletNo) : '') + ' · ' + pill + (i.serverId ? ' · ' + esc(i.serverId) : '') +
           (i.attempts && isOpen ? ' · tried ' + i.attempts + '×' : '') + '</div>' +
           (other ? '<div class="sub">Saved by ' + esc(i.owner.name) + ' — uploads when they log in on this phone</div>' : '') +
           (i.lastError && isOpen ? '<div class="err">' + esc(i.lastError) + '</div>' : '') +

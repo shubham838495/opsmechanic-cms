@@ -20,6 +20,7 @@ node test/photo.e2e.js             # in-app camera, crop, form drafts
 node test/ui.e2e.js                # home dashboard, PDF record (stubbed server answers)
 node test/reliability.e2e.js       # storage, uploads, app updates, login, crash card
 node test/integration.e2e.js       # the same screens against the real Code.gs on the mock
+node test/stock.e2e.js             # stock count on two phones against the real Code.gs
 node test/pdf-layout.js            # prints sample PDFs on A4 and Letter: one page per entry with photos
 node -e "new Function(require('fs').readFileSync('web/js/app.js','utf8'))"   # quick syntax check of the app
 ```
@@ -88,6 +89,12 @@ Outlet access always goes through `canAccessOutlet_`, `requireOutlet_` (writes; 
 - **Cancelled entries** (`cancelRecord_`, ADMIN/MANAGER): the row stays with text in its `Cancelled` column and is logged. Every total, balance, history, hint and duplicate check reads entries through `liveAll_`, never `readAll_`; Accounts shows them only with status `cancelled`.
 - **Expense head** = `Category || Vendor_Name || 'Other'`. Category is optional.
 - **Booklet numbers** (`Booklet_No`) are optional and unique per outlet. The server rejects repeats. The app suggests the next number from `bootstrap.hints` (all phones); a phone's own last number counts only while the server cannot know it yet (`loadFastHints`).
+
+**Stock count** (`web/js/stock.js`, route `#/stock`; `saveStock_`, `stock_`, `stockItems_` in Code.gs).
+- One `Stock_Counts` row per outlet + date + cupboard, lines as JSON in `Lines` (keep it the last column; it is read separately). Equipment is the same with `Kind` EQUIP and no date.
+- A phone sends only changed lines `{id, at, …}` through the outbox (type `stock`). Server (`stockMerge_`) and phone (`merge`) keep the newest version of each line id, so order, retries and two phones on one cupboard are safe. Keep the two the same.
+- Purchase-unit and consumption-unit amounts are never added together. Empty = not counted, 0 = none left; the Petpooja CSV keeps that difference and lists every item.
+- The item list (`Stock_Items`) is loaded by an admin from Petpooja's closing CSV and cached on phones by `sig`; it is not in this public repo (`*.personal.csv` is gitignored).
 
 **Reports.**
 - `accounts_` returns filtered rows: type all/vouchers/bills, `status` all/paid/unpaid (vouchers count as paid), vendor, and the `q` search.

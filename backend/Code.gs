@@ -56,6 +56,8 @@ var SCHEMA = {
                'Ref_No', 'Note', 'Proof_URL', 'Submitted_By', 'Created_On_Device', 'Synced_At', 'Cancelled'],
   PDF_Log:    ['PDF_ID', 'Created_At', 'Created_By', 'Outlet_ID', 'Outlet_Name', 'From', 'To', 'Filters', 'Entries', 'Photos',
                'Part', 'File_ID', 'File_Name', 'Sig', 'Days', 'Status_Skipped'],
+  Stock_Items:  ['Item', 'Category', 'Purchase_Unit', 'Consumption_Unit', 'Barcode'],
+  Stock_Counts: ['Count_Key', 'Outlet_ID', 'Outlet_Name', 'Kind', 'Date', 'Cupboard', 'Items', 'Updated_At', 'Updated_By', 'Lines'],
   Settings:   ['Key', 'Value'],
   Logs:       ['Timestamp', 'Level', 'Action', 'User', 'Message', 'Details']
 };
@@ -66,7 +68,8 @@ var TEXT_COLUMNS = ['Outlet_ID', 'Outlet_Code', 'User_ID', 'Username', 'Outlet_I
   'Synced_At', 'Paid_On', 'Created_At', 'Last_Login', 'Timestamp', 'Last_Report_Sent',
   'Pay_Ref', 'Platform_Sales', 'Cancelled', 'Expense_From', 'Imprest_Amount',
   'Outlet_Name', 'Area', 'Name', 'Vendor_Name', 'Category', 'Description', 'Note', 'Remarks', 'Message', 'Details',
-  'PDF_ID', 'From', 'To', 'Filters', 'File_ID', 'File_Name', 'Sig', 'Days'];
+  'PDF_ID', 'From', 'To', 'Filters', 'File_ID', 'File_Name', 'Sig', 'Days',
+  'Item', 'Purchase_Unit', 'Consumption_Unit', 'Barcode', 'Count_Key', 'Cupboard', 'Updated_At', 'Lines'];
 
 var DEFAULT_LISTS = {
   CATEGORY: ['Raw Material', 'Milk', 'Ice', 'Bakery Purchase', 'Water', 'Cleaning', 'Maintenance',
@@ -178,6 +181,11 @@ var ACTIONS = {
   history:          { fn: history_ },
   dashboard:        { fn: dashboard_ },
   clientError:      { fn: clientError_ },
+  stock:            { fn: stock_ },
+  saveStock:        { fn: saveStock_ },
+  stockItems:       { fn: stockItems_ },
+  saveStockItems:   { fn: saveStockItems_, roles: ['ADMIN'] },
+  saveStockBottles: { fn: saveStockBottles_, roles: ['ADMIN', 'MANAGER'] },
   markDuePaid:      { fn: markDuePaid_, roles: ['ADMIN', 'MANAGER'] },
   addListValue:     { fn: addListValue_, roles: ['ADMIN', 'MANAGER'] },
   saveList:         { fn: saveList_, roles: ['ADMIN'] },
@@ -2090,7 +2098,7 @@ function deleteOutlet_(d, user) {
     if (!outlet) fail_('VALIDATION', 'Outlet not found.');
     var used = ['Vouchers', 'Due_Bills', 'Daily_Cash', 'Imprest_Reimbursements'].some(function (n) {
       return readAll_(n).some(function (r) { return String(r.Outlet_ID) === String(d.id); });
-    });
+    }) || stockHeads_().some(function (h) { return String(h.Outlet_ID) === String(d.id); });
     if (used) fail_('VALIDATION', outlet.Outlet_Name + ' has saved entries, so it cannot be deleted. Untick "Active" to close it instead — its history stays.');
     deleteRow_('Outlets', outlet._row);
     // Remove the outlet from every user's access list.
@@ -2103,6 +2111,236 @@ function deleteOutlet_(d, user) {
     unlock_(lock);
   }
   return bootstrap_({}, user);
+}
+
+// ───────────────────────── stock count (cupboard by cupboard, for the Petpooja closing) ─────────────────────────
+
+/*
+ * Stock_Counts has one row per outlet + date + cupboard (equipment: one row per outlet + cupboard, no date, because
+ * it is a standing list). Lines is JSON: [{id, at, x?, n, …}]. A phone sends only the lines it changed; each line is
+ * kept or replaced by its own id and time (the newest wins, x = deleted), so two phones counting the same cupboard,
+ * a retry, or uploads in the wrong order can never lose or double a line.
+ *   stock:      n item, pu / cu units, p / c amount in purchase / consumption unit (left out = not counted in it),
+ *               i what was typed, r note, by
+ *   equipment:  n name, q quantity, k condition, r note, by
+ */
+var STOCK_CONDITIONS = ['Good', 'Fair', 'Needs Repair', 'Damaged', 'Not Working'];
+var STOCK_CELL_MAX = 48000;                  // Sheets allows 50,000 characters in a cell
+var STOCK_BOTTLES_KEY = 'Stock_Bottles';
+var DEFAULT_BOTTLES = [
+  { id: 'b1000', label: '1 L bottle', ml: 1000, tare: null, density: 1, notes: '' },
+  { id: 'b750', label: '750 ml bottle', ml: 750, tare: null, density: 1, notes: '' },
+  { id: 'b700', label: '700 ml bottle', ml: 700, tare: null, density: 1, notes: '' },
+  { id: 'b500', label: '500 ml bottle', ml: 500, tare: null, density: 1, notes: '' }
+];
+
+function stockKey_(outletId, kind, date, cupboard) { return [outletId, kind, date, cupboard.toLowerCase()].join('|'); }
+
+/** All rows without their Lines (that column is big): { row, Count_Key, Outlet_ID, … }. Lines must stay the last column of SCHEMA. */
+function stockHeads_() {
+  var sh = sheet_('Stock_Counts'), h = headersOf_('Stock_Counts', sh), n = h.indexOf('Lines'), last = sh.getLastRow();
+  if (last < 2) return [];
+  return sh.getRange(2, 1, last - 1, n).getValues().map(function (v, i) { return rowObj_(h.slice(0, n), v, i + 2); });
+}
+
+/** Reads Lines of these heads. Rows near each other are read in one call. */
+function stockLines_(heads) {
+  var sh = sheet_('Stock_Counts'), col = headersOf_('Stock_Counts', sh).indexOf('Lines') + 1, runs = [];
+  heads.slice().sort(function (a, b) { return a._row - b._row; }).forEach(function (x) {
+    var run = runs[runs.length - 1];
+    if (run && x._row - run[run.length - 1]._row <= 20) run.push(x); else runs.push([x]);
+  });
+  runs.forEach(function (run) {
+    var first = run[0]._row, vals = sh.getRange(first, col, run[run.length - 1]._row - first + 1, 1).getValues();
+    run.forEach(function (x) { x.lines = stockParse_(vals[x._row - first][0], x.Count_Key); });
+  });
+  return heads;
+}
+
+function stockParse_(s, key) {
+  if (!String(s || '')) return [];
+  try {
+    var a = JSON.parse(String(s));
+    if (Array.isArray(a)) return a;
+  } catch (e) { /* below */ }
+  // Never carry on with an empty list: the next save would wipe the count.
+  throw new Error('Stock_Counts row ' + key + ' was changed by hand and cannot be read.');
+}
+
+/** A typed amount, or null when the box was left empty (not counted is not the same as 0). */
+function stockQty_(v, label) {
+  if (v === undefined || v === null || v === '') return null;
+  var n = Number(v);
+  if (!isFinite(n) || n < 0 || n > 1e7) fail_('VALIDATION', label + ' must be a number, 0 or more.');
+  return Math.round(n * 1000) / 1000;
+}
+
+function stockLine_(l, kind, user) {
+  l = l || {};
+  var id = String(l.id || ''), at = Number(l.at);
+  if (!/^[A-Za-z0-9-]{8,64}$/.test(id) || !(at > 0)) fail_('VALIDATION', 'This count could not be read. Update the app.');
+  // A phone whose clock runs ahead must not block later corrections from other phones.
+  var out = { id: id, at: Math.min(Math.round(at), Date.now()) };
+  if (l.x) { out.x = 1; return out; }
+  out.n = clean_(l.n).slice(0, 120);
+  if (!out.n) fail_('VALIDATION', 'A line has no item name.');
+  if (kind === 'EQUIP') {
+    out.q = stockQty_(l.q, out.n + ': quantity');
+    if (!out.q) fail_('VALIDATION', out.n + ': quantity must be 1 or more.');
+    if (STOCK_CONDITIONS.indexOf(l.k) === -1) fail_('VALIDATION', out.n + ': pick the condition.');
+    out.k = l.k;
+  } else {
+    var p = stockQty_(l.p, out.n), c = stockQty_(l.c, out.n), cu = clean_(l.cu).slice(0, 20);
+    if (p === null && c === null) fail_('VALIDATION', out.n + ': type a quantity.');
+    if (c !== null && !cu) fail_('VALIDATION', out.n + ' has no consumption unit.');
+    // Only what is filled in: a cupboard with a few hundred items must fit in one cell.
+    out.pu = clean_(l.pu).slice(0, 20);
+    if (cu) out.cu = cu;
+    if (p !== null) out.p = p;
+    if (c !== null) out.c = c;
+    var typed = {};
+    Object.keys(l.i || {}).slice(0, 12).forEach(function (k) { typed[String(k).slice(0, 8)] = String(l.i[k]).slice(0, 20); });
+    out.i = typed;
+  }
+  if (l.r) out.r = clean_(l.r).slice(0, 200);
+  out.by = String(user.Name).slice(0, 40);
+  return out;
+}
+
+/** Newest version of every line; at the same moment a deletion wins. */
+function stockMerge_(have, add) {
+  var out = have.slice(), at = {};
+  out.forEach(function (l, i) { at[l.id] = i; });
+  add.forEach(function (l) {
+    var i = at[l.id];
+    if (i === undefined) { at[l.id] = out.length; out.push(l); }
+    else if (l.at > out[i].at || (l.at === out[i].at && l.x)) out[i] = l;
+  });
+  return out;
+}
+
+/** d: { outletId, kind: 'STOCK'|'EQUIP', date (stock only), cupboard, lines }. Safe to repeat. */
+function saveStock_(d, user) {
+  var kind = d.kind === 'EQUIP' ? 'EQUIP' : 'STOCK';
+  var date = kind === 'EQUIP' ? '' : requireDate_(d.date);
+  var cupboard = clean_(d.cupboard).replace(/\s+/g, ' ').slice(0, 40);
+  if (!cupboard) fail_('VALIDATION', 'Pick a cupboard.');
+  if (!Array.isArray(d.lines) || !d.lines.length || d.lines.length > 400) fail_('VALIDATION', 'Nothing to save.');
+  var outlet = requireOutlet_(user, d.outletId), id = String(outlet.Outlet_ID);
+  var lines = d.lines.map(function (l) { return stockLine_(l, kind, user); });
+  var key = stockKey_(id, kind, date, cupboard);
+  var lock = lock_();
+  try {
+    var head = stockHeads_().filter(function (h) { return h.Count_Key === key; })[0];
+    var all = stockMerge_(head ? stockLines_([head])[0].lines : [], lines);
+    var json = JSON.stringify(all);
+    if (json.length > STOCK_CELL_MAX) fail_('VALIDATION', cupboard + ' has too many lines. Use a second cupboard name, for example "' + cupboard + ' B".');
+    var row = { Items: all.filter(function (l) { return !l.x; }).length, Updated_At: nowStamp_(),
+                Updated_By: String(user.Name) + ' (' + user.Username + ')', Lines: json };
+    if (head) updateRow_('Stock_Counts', head._row, row);
+    else {
+      row.Count_Key = key; row.Outlet_ID = id; row.Outlet_Name = String(outlet.Outlet_Name);
+      row.Kind = kind; row.Date = date; row.Cupboard = cupboard;
+      appendObj_('Stock_Counts', row);
+    }
+  } finally {
+    unlock_(lock);
+  }
+  return { id: '' };
+}
+
+/** One outlet's count of a date, its equipment, the cupboard names in use and the dates counted before. */
+function stock_(d, user) {
+  var outlet = requireOutletForRead_(user, clean_(d.outletId)), id = String(outlet.Outlet_ID);
+  var date = requireDate_(d.date);
+  var mine = stockHeads_().filter(function (h) { return String(h.Outlet_ID) === id && Number(h.Items) >= 0; });
+  var counted = {}, names = {}, prev = '';
+  mine.forEach(function (h) {
+    names[h.Cupboard.toLowerCase()] = String(h.Cupboard);
+    if (h.Kind !== 'STOCK' || !Number(h.Items)) return;
+    counted[h.Date] = (counted[h.Date] || 0) + Number(h.Items);
+    if (h.Date < date && h.Date > prev) prev = h.Date;
+  });
+  var need = mine.filter(function (h) { return h.Kind === 'EQUIP' || h.Date === date || (prev && h.Date === prev); });
+  function shelf(h) { return { cupboard: String(h.Cupboard), updatedAt: String(h.Updated_At), updatedBy: String(h.Updated_By), lines: h.lines }; }
+  stockLines_(need);
+  function pick(kind, day) { return need.filter(function (h) { return h.Kind === kind && String(h.Date) === day; }).map(shelf); }
+  return {
+    outletId: id, outletName: String(outlet.Outlet_Name), date: date,
+    shelves: pick('STOCK', date), equipment: pick('EQUIP', ''),
+    // Last count: only names and what was typed per box, to start today's sheet from.
+    last: prev ? { date: prev, shelves: pick('STOCK', prev).map(function (s) {
+      return { cupboard: s.cupboard, items: s.lines.filter(function (l) { return !l.x; }).map(function (l) { return { n: l.n, b: (l.i || {}).b || '', s: (l.i || {}).s || '' }; }) }; }) } : null,
+    cupboards: Object.keys(names).map(function (k) { return names[k]; }),
+    dates: Object.keys(counted).sort().reverse().slice(0, 60).map(function (k) { return { date: k, items: counted[k] }; })
+  };
+}
+
+function stockBottles_() {
+  try {
+    var b = JSON.parse(settings_()[STOCK_BOTTLES_KEY] || '');
+    if (Array.isArray(b)) return b;
+  } catch (e) { /* never saved yet */ }
+  return DEFAULT_BOTTLES;
+}
+
+/** The item list (875 rows and more) is sent only when the phone's copy (sig) is out of date. */
+function stockItems_(d) {
+  var items = readAll_('Stock_Items').filter(function (r) { return String(r.Item); }).map(function (r) {
+    return [String(r.Item), String(r.Category), String(r.Purchase_Unit), String(r.Consumption_Unit), String(r.Barcode)]; });
+  var bottles = stockBottles_(), sig = textHash_(JSON.stringify([items, bottles]));
+  return clean_(d.sig) === sig ? { same: true, sig: sig } : { sig: sig, items: items, bottles: bottles };
+}
+
+/** Replaces the whole item list (from Petpooja's closing stock file). Counts already saved keep their own names and units. */
+function saveStockItems_(d, user) {
+  var seen = {}, rows = (Array.isArray(d.items) ? d.items : []).map(function (r) {
+    var x = (Array.isArray(r) ? r : []).map(function (v) { return clean_(v).slice(0, 120); });
+    if (!x[0] || !x[2]) fail_('VALIDATION', 'Every item needs a name and a purchase unit' + (x[0] ? ' (' + x[0] + ').' : '.'));
+    var k = x[0].toLowerCase();
+    if (seen[k]) fail_('VALIDATION', x[0] + ' is in the list twice.');
+    seen[k] = true;
+    return { Item: x[0], Category: x[1] || '', Purchase_Unit: x[2], Consumption_Unit: x[3] || '', Barcode: x[4] || '' };
+  });
+  if (!rows.length || rows.length > 5000) fail_('VALIDATION', 'The item list is empty or too long.');
+  var lock = lock_();
+  try {
+    var sh = sheet_('Stock_Items'), h = headersOf_('Stock_Items', sh), before = sh.getLastRow() - 1;
+    growSheet_(sh, rows.length + 1, h.length);
+    var blank = h.map(function () { return ''; });
+    var vals = rows.map(function (r) { return h.map(function (k) { return r[k] === undefined ? '' : cellText_(r[k]); }); });
+    while (vals.length < before) vals.push(blank);       // written in one go, so the list is never half there
+    forget_('Stock_Items');
+    sh.getRange(2, 1, vals.length, h.length).setNumberFormat('@').setValues(vals);
+  } finally {
+    unlock_(lock);
+  }
+  log_('INFO', 'saveStockItems', user.Username, 'Item list replaced: ' + rows.length + ' items', '');
+  return stockItems_({});
+}
+
+/** Bottle sizes and empty weights, the same for all outlets. */
+function saveStockBottles_(d, user) {
+  var list = (Array.isArray(d.bottles) ? d.bottles : []).map(function (b, i) {
+    b = b || {};
+    var label = clean_(b.label).slice(0, 60), ml = Number(b.ml), density = b.density === '' || b.density === undefined ? 1 : Number(b.density);
+    if (!label) fail_('VALIDATION', 'Every bottle needs a name.');
+    if (!(ml > 0 && ml <= 50000)) fail_('VALIDATION', label + ': type the full size in ml.');
+    if (!(density >= 0.5 && density <= 2)) fail_('VALIDATION', label + ': density must be between 0.5 and 2 g per ml.');
+    return { id: /^[A-Za-z0-9-]{2,64}$/.test(String(b.id)) ? String(b.id) : 'b' + randomString_(8), label: label, ml: ml,
+             tare: stockQty_(b.tare, label + ': empty weight'), density: density, notes: clean_(b.notes).slice(0, 120) };
+  });
+  if (!list.length || list.length > 100) fail_('VALIDATION', 'Keep at least one bottle.');
+  var lock = lock_();
+  try {
+    var row = readAll_('Settings').filter(function (r) { return r.Key === STOCK_BOTTLES_KEY; })[0];
+    if (row) updateRow_('Settings', row._row, { Value: JSON.stringify(list) });
+    else appendObj_('Settings', { Key: STOCK_BOTTLES_KEY, Value: JSON.stringify(list) });
+  } finally {
+    unlock_(lock);
+  }
+  log_('INFO', 'saveStockBottles', user.Username, 'Bottle list saved: ' + list.length, '');
+  return stockItems_({});
 }
 
 // ───────────────────────── imprest ─────────────────────────

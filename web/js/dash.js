@@ -191,6 +191,7 @@
         tile('#/history', '📊', 'History', 'Entries &amp; due list') +
         tile('#/accounts', '📑', 'Accounts', 'Vouchers &amp; bills · export') +
         tile('#/pdfs', '📅', 'PDF record', 'Dates done &amp; pending') +
+        tile('#/stock', '📦', 'Stock count', 'Cupboards &amp; Petpooja closing') +
         '</div><div id="dashTodo"></div>' +
         ((s.pending || s.failed) ? '<div class="card"><h2>Uploads</h2><button class="btn" id="syncNow" style="margin-top:0">⇪ Upload now</button></div>' : '') +
         h.installCard();

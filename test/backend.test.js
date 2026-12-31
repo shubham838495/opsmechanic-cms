@@ -1359,4 +1359,100 @@ ok('PDF asked for twice at once: made once, the second waits; never while holdin
   assert.strictEqual(held, 0);
 });
 
+// ───────────── stock count ─────────────
+
+const L = (id, at, o) => Object.assign({ id: 'line-000' + id, at, n: 'Milk', cat: 'Dairy', pu: 'ltr.', cu: 'Ml', p: null, c: 1000, i: { o: '1000' } }, o);
+let kt;
+const K = () => {
+  if (!kt) {
+    const u = call('saveUser', { name: 'Counter', username: 'counter', password: 'count-1234', role: 'STAFF', outletIds: [usn()], active: true });
+    assert(u.ok, JSON.stringify(u));
+    kt = g.post({ action: 'login', data: { username: 'counter', password: 'count-1234' } }).data.token;
+  }
+  return kt;
+};
+const shelfOf = (r, name) => r.data.shelves.find((s) => s.cupboard === name);
+
+ok('stock: phones counting the same cupboard never lose or double a line; order and retries do not matter', () => {
+  const o = usn(), base = { outletId: o, date: today, cupboard: 'Cupboard 1' };
+  const send = (lines, tok, more) => call('saveStock', Object.assign({}, base, { lines }, more), tok);
+  const t = Date.now() - 100000;
+  assert(send([L(1, t), L(2, t, { n: 'Cups', pu: 'nos', cu: '', p: 0, c: null })], K()).ok, 'staff can count');
+  assert(send([L(3, t + 1, { n: '=Beans', p: 2, c: null })]).ok);
+  assert(send([L(1, t + 5, { c: 500 })]).ok);
+  assert(send([L(1, t), L(2, t, { n: 'Cups', pu: 'nos', cu: '', p: 0, c: null })], K()).ok, 'an old upload arrives late');
+  assert(send([{ id: 'line-0003', at: t + 9, x: 1 }], K(), { cupboard: ' cupboard  1 ' }).ok, 'same cupboard, typed differently');
+  let r = call('stock', { outletId: o, date: today }, K());
+  assert.strictEqual(r.data.shelves.length, 1);
+  const live = shelfOf(r, 'Cupboard 1').lines.filter((l) => !l.x);
+  assert.deepStrictEqual(live.map((l) => [l.n, l.p, l.c]), [['Milk', undefined, 500], ['Cups', 0, undefined]]);
+  assert.deepStrictEqual(r.data.dates, [{ date: today, items: 2 }]);
+});
+
+ok('stock: a phone with a wrong clock cannot block later corrections', () => {
+  const o = usn(), q = { outletId: o, date: today, cupboard: 'Clock' };
+  call('saveStock', Object.assign({ lines: [L(1, Date.now() + 9e9, { c: 1 })] }, q));
+  const at = shelfOf(call('stock', { outletId: o, date: today }), 'Clock').lines[0].at;
+  assert(at <= Date.now());
+});
+
+ok('stock: bad input and other outlets are refused; equipment is a standing list', () => {
+  const o = usn(), q = { outletId: o, date: today, cupboard: 'C2' };
+  const bad = (lines, more) => { const r = call('saveStock', Object.assign({}, q, { lines }, more)); assert.strictEqual(r.code, 'VALIDATION', JSON.stringify(r)); };
+  bad([L(1, 5, { c: -1 })]); bad([L(1, 5, { c: 'x' })]); bad([L(1, 5, { c: null })]); bad([L(1, 5, { cu: '' })]); bad([]);
+  bad([L(1, 5)], { cupboard: ' ' }); bad([L(1, 5)], { date: '2999-01-01' });
+  bad(Array.from({ length: 399 }, (_, i) => L(1000 + i, 5, { r: 'x'.repeat(150) })));
+  assert.strictEqual(call('saveStock', Object.assign({}, q, { outletId: npl(), lines: [L(1, 5)] }), K()).code, 'FORBIDDEN');
+  assert.strictEqual(call('stock', { outletId: npl(), date: today }, K()).code, 'FORBIDDEN');
+  // The biggest category (264 items) plus more must fit in one cupboard.
+  const many = Array.from({ length: 300 }, (_, i) => ({ id: 'abcdefgh' + (1000 + i), at: Date.now(), n: 'Stainless steel serving item ' + i, cat: 'Assets', pu: 'nos', cu: '', p: 120, c: null, i: { x: '2', b: '50', l: '20' }  }));
+  assert(call('saveStock', Object.assign({}, q, { cupboard: 'Big', lines: many })).ok, 'a big cupboard fits');
+  assert(call('saveStock', Object.assign({}, q, { cupboard: 'Big', lines: many.map((l) => ({ id: l.id, at: l.at + 1, x: 1 })) })).ok);
+  const eq = { outletId: o, kind: 'EQUIP', cupboard: 'C2' };
+  assert.strictEqual(call('saveStock', Object.assign({ lines: [{ id: 'equip-01', at: 5, n: 'Grinder', q: 1, k: 'Odd' }] }, eq)).code, 'VALIDATION');
+  assert(call('saveStock', Object.assign({ lines: [{ id: 'equip-01', at: 5, n: 'Grinder', q: 1, k: 'Damaged', r: 'blade' }] }, eq), K()).ok);
+  for (const d of [today, yesterday]) {
+    const r = call('stock', { outletId: o, date: d }).data;
+    assert.strictEqual(r.equipment[0].lines[0].k, 'Damaged');
+    assert.strictEqual(r.shelves.length, d === today ? 3 : 0);
+  }
+});
+
+ok('stock: the last count is offered as a starting list', () => {
+  const o = npl();
+  call('saveStock', { outletId: o, date: yesterday, cupboard: 'Bar', lines: [L(1, 5, { i: { b: '50' } }), { id: 'line-0009', at: 6, x: 1 }] });
+  const r = call('stock', { outletId: o, date: today }).data;
+  assert.deepStrictEqual(r.last, { date: yesterday, shelves: [{ cupboard: 'Bar', items: [{ n: 'Milk', b: '50', s: '' }] }] });
+  assert.deepStrictEqual(r.shelves, []); assert.deepStrictEqual(r.cupboards, ['Bar']);
+});
+
+ok('stock: a row broken by hand is reported, never overwritten', () => {
+  const o = npl(), sh = sheetOf('Stock_Counts'), row = sh.rows.find((r) => String(r[5]) === 'Bar'), good = row[9];
+  row[9] = '[{"id":';
+  assert.strictEqual(call('saveStock', { outletId: o, date: yesterday, cupboard: 'Bar', lines: [L(2, 7)] }).code, 'SERVER');
+  assert.strictEqual(row[9], '[{"id":');
+  row[9] = good;
+});
+
+ok('stock items: admin replaces the list; a shorter list leaves nothing behind; sent only when changed', () => {
+  const list = (n) => Array.from({ length: n }, (_, i) => ['Item ' + i, 'Food', 'kg', 'Gm', i ? '' : '00123']);
+  assert.strictEqual(call('saveStockItems', { items: list(3) }, K()).code, 'FORBIDDEN');
+  assert.strictEqual(call('saveStockItems', { items: list(1500) }).data.items.length, 1500);
+  const r = call('saveStockItems', { items: list(3) }).data;
+  assert.strictEqual(r.items.length, 3); assert.strictEqual(r.items[0][4], '00123');
+  assert.deepStrictEqual(call('stockItems', { sig: r.sig }, K()).data, { same: true, sig: r.sig });
+  assert.strictEqual(call('saveStockItems', { items: list(2).concat([['item 0', '', 'kg']]) }).code, 'VALIDATION');
+  assert.strictEqual(r.bottles.length, 4);
+  const b = call('saveStockBottles', { bottles: [{ label: 'Monin', ml: 700, tare: '480', density: '1.3' }] }).data;
+  assert.strictEqual(b.bottles[0].tare, 480); assert.notStrictEqual(b.sig, r.sig);
+  assert.strictEqual(call('saveStockBottles', { bottles: [] }).code, 'VALIDATION');
+});
+
+ok('stock: an outlet with only a stock count cannot be deleted', () => {
+  const n = call('saveOutlet', { name: 'Stock only', code: 'STK', area: 'Indore', openingImprest: 0 });
+  const id = n.data.outlets.find((x) => x.code === 'STK').id;
+  assert(call('saveStock', { outletId: id, date: today, cupboard: 'A', lines: [L(1, 5)] }).ok);
+  assert.strictEqual(call('deleteOutlet', { id }).code, 'VALIDATION');
+});
+
 console.log('\n' + pass + ' backend checks passed');
