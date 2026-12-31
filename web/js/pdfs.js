@@ -158,7 +158,7 @@
       if (all) all.onclick = function () {
         if (!online()) return;
         ui.pdfProgress.make(o.name + ' — ' + monthName(m), runs.map(function (r) { return { label: range(r.from, r.to), req: request(o.id, r.from, r.to) }; }),
-          { keep: false, after: refresh, wait: 'Keep the app open. Close stops after the PDF being made now.' });
+          { keep: false, after: refresh, wait: 'One PDF after another. Stop ends after the one being made now.' });
       };
     }
 

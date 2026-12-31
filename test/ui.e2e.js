@@ -255,6 +255,7 @@ function pdfDays(oid, month) {
     await page.waitForSelector('text=All 3 parts are ready');
     await page.screenshot({ path: shots + '/ui-pdf-parts.png' });
     assert.deepStrictEqual(asked.map((d) => d.offset || 0), [0, 40, 40, 80]);
+    await page.waitForSelector('text=/All parts in one PDF|Could not join/', { timeout: 30000 });
     const parts = await page.innerText('.pdfv-list');
     assert(parts.includes('2 photos could not be opened') && parts.includes(ymd(-1) + ' to ' + T) && !parts.includes('left out'), parts);
     await page.click('.pdfv [data-x]');
@@ -268,11 +269,41 @@ function pdfDays(oid, month) {
     await page.waitForSelector('text=All 3 parts are ready');
     assert.deepStrictEqual(asked.map((d) => d.offset || 0), [0, 40, 80]);
     await page.click('.pdfv [data-x]');
-    // Close stops the loop.
+    // In the background: other screens work, the strip shows it, Open brings the finished PDF back.
     asked.length = 0;
+    await page.click('#accPics'); await page.click('[data-hide]');
+    assert(!(await page.isVisible('.pdfv')));
+    await page.waitForSelector('#pdfBg >> text=Making');
+    await page.evaluate(() => { location.hash = '#/new/bill'; });
+    await page.waitForSelector('#pdfBg >> text=PDF ready — tap to open');
+    await page.screenshot({ path: shots + '/ui-pdf-background.png' });
+    assert.deepStrictEqual(asked.map((d) => d.offset || 0), [0, 40, 80]);
+    await page.click('#pdfBg [data-bg]');
+    await page.waitForSelector('text=All 3 parts are ready');
+    await page.click('.pdfv [data-x]');
+    assert.strictEqual(await page.locator('#pdfBg').count(), 0);
+    assert.strictEqual(await page.locator('.pdfv').count(), 0);
+    // A lost connection is tried again by itself.
+    await page.goto(APP + '/#/accounts'); await page.waitForSelector('#accPics');
+    asked.length = 0;
+    await page.evaluate(() => { const call = OM.api.call; let lost = false;
+      OM.api.call = function (a) { if (a === 'photosPdf' && !lost) { lost = true; return Promise.reject(new Error('Failed to fetch')); } return call.apply(OM.api, arguments); }; });
     await page.click('#accPics'); await page.click('.pdfv [data-x]');
+    await page.waitForSelector('#pdfBg >> text=PDF ready', { timeout: 15000 });
+    // After a failure nobody saw: the strip says so and the retry is still there.
+    await page.click('#pdfBg [data-bgx]');
+    assert.strictEqual(await page.locator('#pdfBg').count(), 0);
+    failOnce = true;
+    await page.click('#accPics'); await page.click('.pdfv [data-x]');
+    await page.waitForSelector('#pdfBg >> text=PDF not finished');
+    await page.click('#pdfBg [data-bg]'); await page.click('[data-again]');
+    await page.waitForSelector('text=All 3 parts are ready');
+    await page.click('.pdfv [data-x]');
+    // Stop ends the loop.
+    asked.length = 0;
+    await page.click('#accPics'); await page.click('[data-stop]');
     await wait(1000);
-    assert.strictEqual(asked.length, 1, 'no part is made after Close');
+    assert.strictEqual(asked.length, 1, 'no part is made after Stop');
 
     // The list changed between parts: the server's words are shown, part 1 stays, and the button starts over.
     asked.length = 0; changed = true;

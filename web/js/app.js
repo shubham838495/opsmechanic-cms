@@ -2,7 +2,7 @@
 (function () {
   'use strict';
 
-  var APP_VERSION = '1.7.0';
+  var APP_VERSION = '1.7.1';
   var $app = document.getElementById('app');
   var state = { boot: null, outletId: '', lastSync: null, pending: 0, failed: 0, installPrompt: null, impMonth: '', reimbursePrefill: null };
 
@@ -459,35 +459,79 @@
    *   step   what is being made now; the timer runs on it
    *   part   one finished PDF: its Open / Share / Download buttons appear at once, while the next part is made
    *   note   one finished PDF of a long run, listed without keeping the file on the phone
+   * While a PDF is being made, Hide (or the phone's Back button) only hides the overlay: the work goes on and a
+   * strip above the tabs shows it (pdfStrip). Only Stop, or logging out, ends it.
    */
+  var pdfViews = [];
+  function pdfWorking() { return pdfViews.some(function (v) { return v.working(); }); }
+  /** One line for each PDF in the background: tap to see it. */
+  function pdfStrip() {
+    var el = document.getElementById('pdfBg'), bg = pdfViews.filter(function (v) { return v.hidden(); });
+    if (!el) {
+      if (!bg.length) return;
+      el = document.createElement('div');
+      el.id = 'pdfBg';
+      document.body.appendChild(el);
+    }
+    document.body.classList.toggle('has-pdfbg', !!bg.length);
+    if (!bg.length) { el.remove(); return; }
+    el.innerHTML = bg.map(function (v, i) {
+      return '<div class="pdfbg-row ' + v.state() + '"><button type="button" data-bg="' + i + '">' +
+        (v.working() ? '<span class="spin"></span>' : v.state() === 'bad' ? '⚠️ ' : '📄 ') + '<span>' + esc(v.working() ? v.text() : v.state() === 'bad' ? 'PDF not finished — tap to see' : 'PDF ready — tap to open') + '</span></button>' +
+        (v.working() ? '' : '<button type="button" data-bgx="' + i + '" aria-label="Dismiss">✕</button>') + '</div>';
+    }).join('');
+    el.querySelectorAll('[data-bg]').forEach(function (b) { b.onclick = function () { bg[Number(b.dataset.bg)].show(); }; });
+    el.querySelectorAll('[data-bgx]').forEach(function (b) { b.onclick = function () { bg[Number(b.dataset.bgx)].close(); }; });
+  }
   function pdfProgress(title, opts) {
     opts = opts || {};
     var ov = document.createElement('div');
     ov.className = 'pdfv';
     ov.setAttribute('role', 'dialog'); ov.setAttribute('aria-modal', 'true'); ov.setAttribute('aria-label', title);
-    ov.innerHTML = '<div class="pdfv-bar"><b>' + esc(title) + '</b><button type="button" class="btn sm light" data-x>✕ Close</button></div>' +
+    ov.innerHTML = '<div class="pdfv-bar"><b>' + esc(title) + '</b><button type="button" class="btn sm light" data-x>▾ Hide</button></div>' +
       '<div class="pdfv-body"><div class="pdfv-list" hidden></div><div class="pdfv-wait" role="status"><div class="spin"></div><p id="pdfT"></p>' +
-      '<p class="muted">' + esc(opts.wait || 'Photos are being collected from Drive. Big date ranges take up to a minute. The same PDF opens instantly next time.') + '</p></div></div>';
+      '<p class="muted">' + esc(opts.wait || 'Photos are being collected from Drive. Big date ranges take up to a minute. The same PDF opens instantly next time.') + '</p>' +
+      '<p class="muted">You can use the app meanwhile. Keep it open until the PDF is ready.</p>' +
+      '<div class="pdfv-btns"><button type="button" class="btn accent" data-hide>Continue in background</button><button type="button" class="btn light" data-stop>Stop</button></div></div></div>';
     document.body.appendChild(ov);
     var body = ov.querySelector('.pdfv-body'), list = ov.querySelector('.pdfv-list'), wait = ov.querySelector('.pdfv-wait');
-    var t0 = Date.now(), closed = false, label = 'Making PDF…', urls = [], parts = [];
+    var t0 = Date.now(), closed = false, label = 'Making PDF…', urls = [], parts = [], working = true, bad = false;
+    var xBtn = ov.querySelector('[data-x]');
     function tick() { var el = ov.querySelector('#pdfT'); if (el) el.textContent = label + ' ' + Math.round((Date.now() - t0) / 1000) + ' s'; }
     var timer = setInterval(tick, 500);
     tick();
     var backTo = document.activeElement;
-    function onKey(e) { if (e.key === 'Escape') close(); }
+    function onKey(e) { if (e.key === 'Escape' && !ov.hidden) leave(); }
     document.addEventListener('keydown', onKey);
-    window.addEventListener('hashchange', close);   // the phone's Back button must not leave it over another screen
-    ov.querySelector('[data-x]').onclick = close;
-    ov.querySelector('[data-x]').focus();
-    function stop() { clearInterval(timer); wait.hidden = true; }
+    window.addEventListener('hashchange', leave);   // the phone's Back button must not leave it over another screen
+    xBtn.onclick = leave;
+    ov.querySelector('[data-hide]').onclick = leave;
+    ov.querySelector('[data-stop]').onclick = close;
+    xBtn.focus();
+    function setWorking(on, failed) {
+      working = on; bad = !!failed;
+      xBtn.textContent = on ? '▾ Hide' : '✕ Close';
+      wait.hidden = !on;
+      if (ov.hidden) pdfStrip();
+    }
+    function stop(failed) { clearInterval(timer); setWorking(false, failed); }
+    /** Hide while it is being made, close when it is finished. */
+    function leave() {
+      if (closed || ov.hidden) return;
+      if (!working) { close(); return; }
+      ov.hidden = true;
+      if (backTo && document.contains(backTo)) backTo.focus();
+      pdfStrip();
+    }
     function close() {
       if (closed) return;
       closed = true;
       clearInterval(timer);
       document.removeEventListener('keydown', onKey);
-      window.removeEventListener('hashchange', close);
+      window.removeEventListener('hashchange', leave);
       ov.remove();
+      pdfViews = pdfViews.filter(function (v) { return v !== api; });
+      pdfStrip();
       parts = [];
       // A download that was just tapped still reads from the URL for a moment.
       setTimeout(function () { urls.forEach(function (u) { URL.revokeObjectURL(u); }); urls = []; }, 10000);
@@ -537,7 +581,12 @@
     var api = {
       closed: function () { return closed; },
       close: close,
-      step: function (text) { label = text; t0 = Date.now(); tick(); },
+      hidden: function () { return ov.hidden; },
+      working: function () { return working; },
+      state: function () { return working ? 'busy' : bad ? 'bad' : 'ready'; },
+      text: function () { return label; },
+      show: function () { if (closed) return; ov.hidden = false; pdfStrip(); xBtn.focus(); },
+      step: function (text) { label = text; t0 = Date.now(); tick(); if (ov.hidden) pdfStrip(); },
       part: function (r, name) {
         if (closed) return;
         var p = { i: parts.length, name: r.name || 'photos.pdf', link: r.url, info: infoOf(r) };
@@ -555,6 +604,7 @@
       finish: function (text) {
         if (closed) return;
         stop();
+        if (ov.hidden) { toast('PDF ready'); if (opts.after) opts.after(); }
         if (parts.length === 1 && list.children.length === 1) {   // the usual case: one PDF, shown full size
           var p = parts[0];
           body.innerHTML = (inline && p.url ? '<iframe class="pdfv-frame" title="PDF" src="' + p.url + '"></iframe>'
@@ -572,18 +622,21 @@
       },
       fail: function (e, retry, retryText) {
         var auth = e instanceof OM.api.ApiError && e.code === 'AUTH';
-        if (closed || auth || list.hidden) { close(); apiError(e); return; }
-        stop();   // some parts are ready: keep them and offer the rest again
+        if (closed || auth || (list.hidden && !ov.hidden)) { close(); apiError(e); return; }
+        stop(true);   // some parts are ready, or nobody is looking: keep it and offer the rest again
+        list.hidden = false;
+        if (ov.hidden) toast('PDF not finished: ' + (e.message || e), true);
         list.insertAdjacentHTML('beforeend', '<div class="banner bad" data-err role="alert">' + esc(e.message || String(e)) +
           (retry ? '<button type="button" class="btn light" data-again>↻ ' + esc(retryText || 'Try the rest again') + '</button>' : '') + '</div>');
         var b = list.querySelector('[data-again]');
         if (b) b.onclick = function () {
           list.querySelector('[data-err]').remove();
-          wait.hidden = false; t0 = Date.now(); timer = setInterval(tick, 500); tick();
+          setWorking(true); t0 = Date.now(); timer = setInterval(tick, 500); tick();
           retry();
         };
       }
     };
+    pdfViews.push(api);
     return api;
   }
 
@@ -631,20 +684,22 @@
    * Makes PDFs one after another in one overlay. A big list comes back in parts: the server answers with
    * nextOffset until everything is in (an older server sends no nextOffset: one part, as before).
    *   steps  [{label, req}] — req is the photosPdf request; opts.keep === false only lists what was made
-   * Closing stops after the part being made. Asking again for the same thing while it is still being made
-   * (double tap, or closed and tapped again) shows that same job instead of making a second PDF.
+   * Hiding goes on in the background; Stop ends after the part being made. Asking again for the same thing while it is still being made
+   * (double tap, or hidden and tapped again) shows that same job instead of making a second PDF.
    */
-  var pdfJobs = {};
+  var pdfJobs = {}, pdfDone = {};
   pdfProgress.make = function (title, steps, opts) {
     opts = opts || {};
     var sig = JSON.stringify(steps.map(function (s) { return s.req; }));
     var job = pdfJobs[sig];
     if (job) {
       if (job.view.closed()) { job.view = pdfProgress(title, opts); job.replay(job.view); }
+      else job.view.show();
       return;
     }
+    if (pdfDone[sig]) { pdfDone[sig].close(); delete pdfDone[sig]; }   // a finished one still waiting in the strip: ask again, the list may have changed
     job = pdfJobs[sig] = { view: pdfProgress(title, opts) };
-    var keep = opts.keep !== false, at = 0, offset = 0, part = 1, listSig = '', made = [];
+    var keep = opts.keep !== false, at = 0, offset = 0, part = 1, listSig = '', made = [], retried = false;
     function name() {
       var multi = part > 1 || made.some(function (m) { return m.at === at && m.more; });
       return keep ? (multi ? 'Part ' + part : '') : steps[at].label + (multi ? ' · part ' + part : '');
@@ -666,6 +721,7 @@
       if (offset) { req.offset = offset; if (listSig) req.listSig = listSig; }   // listSig: the server refuses a part of a list that changed
       if (!keep) req.noData = true;   // the files are not shown now: a server that knows this flag sends no bytes
       OM.api.call('photosPdf', req, { timeoutMs: 330000 }).then(function (r) {
+        retried = false;
         markDirty();   // the PDF record and the dashboard count of pending days are out of date now
         var more = Number(r.nextOffset) > offset ? Number(r.nextOffset) : 0;
         var label = more && keep && part === 1 ? 'Part 1' : name();
@@ -678,8 +734,12 @@
         if (closed) { end(); toast(at < steps.length ? 'Stopped. What was made is in PDF record.' : 'PDF ready — see PDF record'); if (opts.after) opts.after(); return; }
         if (at < steps.length) return next();
         end();
+        pdfDone[sig] = job.view;
         job.view.finish(keep ? 'All ' + made.length + ' parts are ready. Open or share each one.' : 'Done. Open them from the list in PDF record.');
       }).catch(function (e) {
+        // A phone that was locked or changed network drops the call, but the server mostly finished the PDF: ask once more.
+        if (!(e instanceof OM.api.ApiError) && !retried && !job.view.closed()) { retried = true; setTimeout(next, 4000); return; }
+        retried = false;
         end();
         // The list changed between two parts: the same offset would be refused again and again, so start over.
         if (offset && /first part/i.test(e.message || '')) {
@@ -694,9 +754,8 @@
 
   /** Shows a PDF made earlier (id from the PDF record). */
   pdfProgress.open = function (id, title, onRefused) {
-    if (pdfJobs[id]) return;
-    pdfJobs[id] = true;
-    var v = pdfProgress(title, { wait: 'Getting the saved PDF from Drive.' });
+    if (pdfJobs[id]) { pdfJobs[id].show(); return; }
+    var v = pdfJobs[id] = pdfProgress(title, { wait: 'Getting the saved PDF from Drive.' });
     v.step('Opening PDF…');
     OM.api.call('openPdf', { id: id }, { timeoutMs: 180000 }).then(function (r) {
       delete pdfJobs[id];
@@ -846,7 +905,7 @@
   function busyScreen() {
     if (/^#\/new\//.test(location.hash)) return true;
     return Array.prototype.some.call(document.body.children, function (el) {
-      if (/^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(el.tagName) || el.hidden || /^(net|app|tabs|toast)$/.test(el.id)) return false;
+      if (/^(SCRIPT|STYLE|LINK|TEMPLATE)$/.test(el.tagName) || el.hidden || /^(net|app|tabs|toast|pdfBg)$/.test(el.id)) return false;
       return getComputedStyle(el).position === 'fixed' && el.offsetWidth > 0;
     });
   }
@@ -943,6 +1002,7 @@
   function showLogin() {
     state.sessionEnded = false;
     netBanner();
+    pdfViews.slice().forEach(function (v) { v.close(); });   // never under the next person's login
     history.replaceState(null, '', '#/login');   // no hashchange, so the login screen is drawn once
     viewLogin();
   }
@@ -2422,7 +2482,7 @@
    */
   var upd = { reg: null, ready: false, asked: 0, hadWorker: false, reloadDue: false, told: false, checked: Date.now(), typedOn: null };
   function safeToReload() {
-    return !busyScreen() && !OM.sync.busy() && upd.typedOn !== location.hash &&
+    return !busyScreen() && !pdfWorking() && !OM.sync.busy() && upd.typedOn !== location.hash &&
       !/^(INPUT|SELECT|TEXTAREA)$/.test((document.activeElement || {}).tagName || '');
   }
   /** sessionStorage that never throws (some phones block it). */
