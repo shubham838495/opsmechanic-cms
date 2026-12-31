@@ -65,14 +65,15 @@ function drawPhoto([w, h, label]) {
   save(usn, { voucher: await photo(...L, 'Voucher only') }, { description: 'x'.repeat(490), bookletNo: '54463' });
   save(usn, { bill: await photo(...P, 'Bill only') });
   save(usn, { voucher: await photo(...P, 'Voucher'), bill: { mime: 'application/pdf', data: Buffer.from('%PDF-1.4').toString('base64') } });
+  for (const s of [P, L, T]) save(usn, { bill: await photo(...s, 'Unpaid') }, { vendor: long.vendor, note: LONG });
   save(usn, null); save(usn, null, { note: LONG });
   const oneOutlet = withPhotos;
   save(npl, await pair(P, P), Object.assign({}, long));
   save(npl, await pair(L, L), Object.assign({}, long, { bookletNo: '54464' }));
   save(npl, null);
 
-  const runs = [['one-outlet', { outletId: usn }, oneOutlet + 1], ['all-outlets', { outletId: 'ALL' }, withPhotos + 1],
-    ['long-first', { outletId: npl, vendor: 'श्री', q: 'दूध', group: 'vendor' }, 2]];
+  const runs = [['one-outlet', { outletId: usn }, oneOutlet + 2], ['all-outlets', { outletId: 'ALL' }, withPhotos + 2],
+    ['long-first', { outletId: npl, vendor: 'श्री', q: 'दूध', group: 'vendor' }, 3]];
   for (const [name, q, expected] of runs) {
     const r = call('photosPdf', Object.assign({ from: today, to: today }, q));
     const html = g.__state.files.find((f) => f.getUrl() === r.url).blob.html;

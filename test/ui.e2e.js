@@ -258,9 +258,9 @@ function pdfDays(oid, month) {
     const parts = await page.innerText('.pdfv-list');
     assert(parts.includes('2 photos could not be opened') && parts.includes(ymd(-1) + ' to ' + T) && !parts.includes('left out'), parts);
     await page.click('.pdfv [data-x]');
-    assert.strictEqual(await page.evaluate(() => window.made), 3);
+    assert.strictEqual(await page.evaluate(() => window.made), 4, '3 parts + the joined one');
     await wait(10300);
-    assert.strictEqual(await page.evaluate(() => window.freed), 3, 'object URLs are given back');
+    assert.strictEqual(await page.evaluate(() => window.freed), 4, 'object URLs are given back');
 
     // Close and tap again while the same PDF is still being made: joins it.
     asked.length = 0;

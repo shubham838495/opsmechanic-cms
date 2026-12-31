@@ -518,6 +518,22 @@
       list.hidden = false;
       list.insertAdjacentHTML('beforeend', '<div class="card pdfv-part">' + html + '</div>');
     }
+    /** A long list was made in parts: also offer them as one file. The parts stay, in case it does not work. */
+    function joinParts() {
+      var size = parts.reduce(function (s, p) { return s + (p.file ? p.file.size : JOIN_MAX); }, 0);
+      if (size > JOIN_MAX) return;       // would push the browser out of memory on a cheap phone
+      list.insertAdjacentHTML('afterbegin', '<div class="card pdfv-part" data-join role="status"><p class="muted">Joining the parts into one PDF…</p></div>');
+      var card = list.querySelector('[data-join]'), files = parts.map(function (p) { return p.file; });
+      joinPdfs(files).then(function (bytes) {
+        if (closed) return;
+        var p = { i: parts.length, name: files[0].name.replace(/ part \d+(?=\.pdf$)/, '') };
+        p.file = new File([bytes], p.name, { type: 'application/pdf' });
+        p.url = URL.createObjectURL(p.file);
+        urls.push(p.url); parts.push(p);
+        card.innerHTML = '<b>All parts in one PDF</b><p class="muted">' + files.length + ' parts joined</p><div class="pdfv-btns">' + buttons(p) + '</div>';
+        bindShare();
+      }).catch(function () { if (!closed) card.innerHTML = '<p class="muted">Could not join the parts into one PDF. Use the parts below.</p>'; });
+    }
     var api = {
       closed: function () { return closed; },
       close: close,
@@ -545,7 +561,10 @@
             : '<div class="pdfv-wait"><div style="font-size:48px">📄</div><p><b>PDF ready</b></p></div>') +
             '<div class="pdfv-tools">' + buttons(p) + '<p class="muted center">' + esc(p.info) + '</p></div>';
           bindShare();
-        } else if (text) list.insertAdjacentHTML('afterbegin', '<p class="banner ok" role="status">' + esc(text) + '</p>');
+        } else if (text) {
+          list.insertAdjacentHTML('afterbegin', '<p class="banner ok" role="status">' + esc(text) + '</p>');
+          if (parts.length > 1) joinParts();
+        }
       },
       done: function (r) {
         if (closed) { toast('PDF ready — saved in Drive → Exports'); return; }
@@ -566,6 +585,35 @@
       }
     };
     return api;
+  }
+
+  var JOIN_MAX = 60 * 1048576;
+  var pdfLib = null;
+  /** The PDF joiner is loaded only when a list needs more than one part. */
+  function loadPdfLib() {
+    if (!pdfLib) {
+      pdfLib = new Promise(function (ok, no) {
+        var s = document.createElement('script');
+        s.src = 'https://cdn.jsdelivr.net/npm/pdf-lib@1.17.1/dist/pdf-lib.min.js';
+        s.integrity = 'sha384-weMABwrltA6jWR8DDe9Jp5blk+tZQh7ugpCsF3JwSA53WZM9/14PjS5LAJNHNjAI';
+        s.crossOrigin = 'anonymous';
+        s.onload = function () { ok(window.PDFLib); };
+        s.onerror = function () { pdfLib = null; s.remove(); no(new Error('Could not load the PDF joiner.')); };
+        document.head.appendChild(s);
+      });
+    }
+    return pdfLib;
+  }
+  function joinPdfs(files) {
+    return loadPdfLib().then(function (L) {
+      return L.PDFDocument.create().then(function (doc) {
+        return files.reduce(function (chain, f) {
+          return chain.then(function () { return f.arrayBuffer(); }).then(function (b) { return L.PDFDocument.load(b); })
+            .then(function (src) { return doc.copyPages(src, src.getPageIndices()); })
+            .then(function (pages) { pages.forEach(function (pg) { doc.addPage(pg); }); });
+        }, Promise.resolve()).then(function () { return doc.save(); });
+      });
+    });
   }
 
   /** base64 → byte chunks, decoded 1 MB at a time so a cheap phone never holds the whole file twice. */
@@ -641,6 +689,8 @@
     }
     next();
   };
+
+  pdfProgress.join = joinPdfs;      // for the tests
 
   /** Shows a PDF made earlier (id from the PDF record). */
   pdfProgress.open = function (id, title, onRefused) {

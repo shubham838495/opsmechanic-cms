@@ -1119,7 +1119,7 @@ function accSearchText_(r) {
 
 // ───────────────────────── PDF of voucher / bill photos ─────────────────────────
 
-var PDF_LAYOUT = 'v2';                       // change when the look changes, so PDFs in the old look are not handed out again
+var PDF_LAYOUT = 'v3';                       // change when the look changes, so PDFs in the old look are not handed out again
 var PDF_MAX_PHOTOS = 120;                    // photos in one PDF; a longer list goes on in the next part
 var PDF_MAX_ENTRIES = 1500;                  // entries in one PDF (keeps the Days cell far below Sheets' 50,000 characters)
 var PDF_MAX_BYTES = 22 * 1024 * 1024;        // photo bytes in one PDF: stays below PDF_INLINE_MAX, and below 50 MB as base64
@@ -1155,9 +1155,11 @@ function pdfText_(s) {
 }
 
 /**
- * One PDF with the entries of the same filters as Accounts, ordered date / vendor / voucher wise.
+ * One PDF with the entries of the same filters as Accounts:
+ *   1. vouchers and paid bills, date / vendor / voucher wise   2. unpaid bills, vendor and then date wise
+ *   3. on the last page, a summary per vendor
  * Every entry with photos gets one page of its own (voucher and bill together); entries without a photo
- * are listed in a table at the end. A long list is made in parts: ask again with offset = nextOffset
+ * are listed in a table at the end of their section. A long list is made in parts: ask again with offset = nextOffset
  * (and listSig, so a list that changed in between is noticed) until nextOffset is null.
  * The file is saved in Drive → Exports and noted in PDF_Log.
  */
@@ -1221,8 +1223,17 @@ function pdfJob_(d, data) {
     for (var i = 0; i < keys.length; i++) if (a[keys[i]] !== b[keys[i]]) return a[keys[i]] < b[keys[i]] ? -1 : 1;
     return 0;
   }
-  var order = { date: ['date', 'id'], vendor: ['vendor', 'date', 'id'], voucher: ['id'] }[group];
-  rows.sort(function (a, b) { return by(a, b, order); });
+  var order = { date: ['date', 'id'], vendor: [], voucher: ['id'] }[group];
+  function vendorDate(a, b) { var x = vendorKey_(a), y = vendorKey_(b); return x !== y ? (x < y ? -1 : 1) : by(a, b, ['date', 'id']); }
+  function isDue(r) { return !r.paid && filters.status !== 'cancelled'; }
+  var due = rows.filter(isDue).sort(vendorDate);
+  rows = rows.filter(function (r) { return !isDue(r); }).sort(group === 'vendor' ? vendorDate : function (a, b) { return by(a, b, order); });
+  var dueAt = rows.length, dueSums = {}, dueTotal = 0;
+  rows = rows.concat(due);
+  due.forEach(function (r) {
+    var s = dueSums[vendorKey_(r)] = dueSums[vendorKey_(r)] || { n: 0, amount: 0 };
+    s.n++; s.amount += r.amount; dueTotal += r.amount;
+  });
 
   var known = {};
   readAll_('Outlets').forEach(function (o) { known[String(o.Outlet_ID)] = o; });
@@ -1240,7 +1251,7 @@ function pdfJob_(d, data) {
     data.from, data.to, filters, title, code, ids.map(function (id) { return names[id]; }),
     rows.map(function (r, i) { return [r.id, hashes[i]]; })]), Utilities.Charset.UTF_8)
     .map(function (b) { return ('0' + (b & 255).toString(16)).slice(-2); }).join('');
-  return { rows: rows, hashes: hashes, filters: filters, from: data.from, to: data.to, total: data.total,
+  return { rows: rows, dueAt: dueAt, dueSums: dueSums, dueTotal: dueTotal, hashes: hashes, filters: filters, from: data.from, to: data.to, total: data.total,
            outletIds: ids, names: names, title: title, code: code, listSig: listSig };
 }
 
@@ -1307,9 +1318,9 @@ function pdfMake_(job, offset, sig, started, user, noData) {
   return pdfResult_(file, pdfId, run, job.listSig, false, noData);
 }
 
-/** Ends a date-wise part at the start of a day when it can, so a day is not spread over two parts. */
+/** Ends a date-wise part at the start of a day when it can, so a day is not spread over two parts. Unpaid bills are not in date order. */
 function pdfCut_(job, offset, end) {
-  if (end >= job.rows.length || job.filters.group !== 'date') return end;
+  if (end >= job.dueAt || job.filters.group !== 'date') return end;
   var b = end;
   while (b > offset && job.rows[b - 1].date === job.rows[end].date) b--;
   return b > offset ? b : end;
@@ -1419,12 +1430,38 @@ function pdfArrange_(dims, boxW, boxH) {
 /** How many lines a text takes at most, for the height set aside for an entry's header. */
 function pdfLines_(s, perLine) { return Math.max(1, Math.ceil(String(s).length / perLine)); }
 
+function vendorKey_(r) { return String(r.vendor || '').trim().replace(/\s+/g, ' ').toLowerCase(); }
+
 function pdfMoney_(n) { return '₹' + Number(n).toFixed(2); }
 
-/** One entry on one page: header, then its photos. topH = height of the title block above it (first page only, else 0). */
-function pdfPageHtml_(job, r, pics, topH) {
+/** Above an unpaid bill: what this vendor is owed in all (a row of its own section, see pdfHtml_). */
+function pdfDueHead_(job, r, first) {
+  var s = job.dueSums[vendorKey_(r)];
+  return (first ? '<div class="outlet">Unpaid bills, vendor wise — ' + (job.rows.length - job.dueAt) + (job.rows.length - job.dueAt === 1 ? ' bill' : ' bills') + ' · ' + pdfMoney_(job.dueTotal) + '</div>' : '') +
+    '<div class="vendor">' + pdfText_(r.vendor || '—') + ' · ' + s.n + (s.n === 1 ? ' unpaid bill' : ' unpaid bills') + ' · ' + pdfMoney_(s.amount) + '</div>';
+}
+function pdfDueHeadH_(r, first) { return (first ? 21 : 0) + 6 + 18 * pdfLines_(String(r.vendor) + ' · 000 unpaid bills · ₹0000000.00', 70); }
+
+/** The last page: entries, paid, unpaid and total of every vendor in the list. */
+function pdfVendorSummary_(job) {
+  var map = {}, all = { n: 0, paid: 0, due: 0 }, cancelled = job.filters.status === 'cancelled';
+  job.rows.forEach(function (r, i) {
+    var k = vendorKey_(r), v = map[k] = map[k] || { name: r.vendor || '—', n: 0, paid: 0, due: 0 };
+    [v, all].forEach(function (s) { s.n++; s[i < job.dueAt ? 'paid' : 'due'] += r.amount; });
+  });
+  function line(tag, name, s) {
+    return '<tr>' + ['<' + tag + '>' + pdfText_(name) + '</' + tag + '>'].concat([s.n].concat(cancelled ? [] : [pdfMoney_(s.paid), pdfMoney_(s.due)], [pdfMoney_(s.paid + s.due)])
+      .map(function (v) { return '<' + tag + ' align="right" nowrap' + (tag === 'th' ? ' style="text-align:right"' : '') + '>' + v + '</' + tag + '>'; })).join('') + '</tr>';
+  }
+  return '<div class="outlet">' + pdfText_(job.title) + ' — Vendor wise summary</div><table class="list" width="100%" cellspacing="0" cellpadding="4"><tr><th>Vendor</th><th align="right" style="text-align:right">Entries</th>' +
+    (cancelled ? '' : '<th align="right" style="text-align:right">Paid</th><th align="right" style="text-align:right">Unpaid</th>') + '<th align="right" style="text-align:right">Total</th></tr>' +
+    Object.keys(map).sort().map(function (k) { return line('td', map[k].name, map[k]); }).join('') + line('th', 'Total', all) + '</table>';
+}
+
+/** One entry on one page: header, then its photos. topH = height of what is printed above it; titled: that includes the title. */
+function pdfPageHtml_(job, r, pics, topH, titled) {
   var name = job.names[r.outletId];
-  var showName = !(topH && job.outletIds.length === 1);   // the title just above already says it
+  var showName = !(titled && job.outletIds.length === 1);   // the title just above already says it
   var line1 = [r.date, r.kind + ' ' + r.id].concat(r.booklet ? ['Booklet no. ' + r.booklet] : []).join(' · ');
   var line2 = [r.vendor, r.category, r.status].concat(r.ref ? ['Ref ' + r.ref] : []).filter(String).join(' · ');
   var used = 16 + (showName ? 22 * pdfLines_(name, 55) : 0) + 20 * pdfLines_(line1, 60) + 17 * pdfLines_(line2, 80) +
@@ -1453,14 +1490,19 @@ function pdfPageHtml_(job, r, pics, topH) {
   return html + '<table class="pics" width="100%" cellspacing="0" cellpadding="0"><tr>' + cells.join(a.side ? '' : '</tr><tr>') + '</tr></table>';
 }
 
-/** Entries without any photo, in one compact table. */
-function pdfNoPhotoHtml_(job, list) {
-  var many = job.outletIds.length > 1;
-  return '<div class="outlet">' + (many ? '' : pdfText_(job.title) + ' — ') + 'No photo attached (' + list.length + ')</div>' +
+/** Entries without any photo, in one compact table. due: unpaid bills, under a line per vendor. */
+function pdfNoPhotoHtml_(job, list, due) {
+  var many = job.outletIds.length > 1, last = null;
+  return '<div class="outlet">' + (many ? '' : pdfText_(job.title) + ' — ') + (due ? 'Unpaid bills without a photo (' : 'No photo attached (') + list.length + ')</div>' +
     '<table class="list" width="100%" cellspacing="0" cellpadding="4"><tr><th>Date</th><th>Entry</th>' + (many ? '<th>Outlet</th>' : '') +
-    '<th>Vendor / details</th><th align="right">Amount</th></tr>' +
+    '<th>Vendor / details</th><th align="right" style="text-align:right">Amount</th></tr>' +
     list.map(function (r) {
-      return '<tr><td nowrap>' + htmlEsc_(r.date) + '</td><td nowrap>' + pdfText_(r.id) + (r.booklet ? '<br>Booklet no. ' + pdfText_(r.booklet) : '') + '</td>' +
+      var head = '';
+      if (due && vendorKey_(r) !== last) {
+        last = vendorKey_(r);
+        head = '<tr><td colspan="' + (many ? 5 : 4) + '">' + pdfDueHead_(job, r, false) + '</td></tr>';
+      }
+      return head + '<tr><td nowrap>' + htmlEsc_(r.date) + '</td><td nowrap>' + pdfText_(r.id) + (r.booklet ? '<br>Booklet no. ' + pdfText_(r.booklet) : '') + '</td>' +
         (many ? '<td>' + pdfText_(job.names[r.outletId]) + '</td>' : '') +
         '<td>' + pdfText_([r.vendor, r.category, r.status, r.ref ? 'Ref ' + r.ref : '', r.description].filter(String).join(' · ')) +
         '</td><td align="right">' + pdfMoney_(r.amount) + '</td></tr>';
@@ -1482,18 +1524,25 @@ function pdfHtml_(job, run, got) {
     : run.total + (run.total === 1 ? ' entry' : ' entries') + ' · Total ' + pdfMoney_(job.total);
   var top = '<div class="title">' + pdfText_(job.title) + '</div><div class="top">' + pdfText_(what) + '<br>' + pdfText_(sum) + '</div>';
   var topH = 8 + 22 * pdfLines_(job.title, 50) + 15 * (pdfLines_(what, 80) + pdfLines_(sum, 80));
-  var blocks = [], none = [];
+  var blocks = [], none = [], dueNone = [], dueStarted = run.offset > job.dueAt;
   rows.forEach(function (r, i) {
-    if (got[i].length) blocks.push(pdfPageHtml_(job, r, got[i], blocks.length ? 0 : topH));
-    else none.push(r);
+    var due = run.offset + i >= job.dueAt;
+    if (due && none.length) { blocks.push(pdfNoPhotoHtml_(job, none)); none = []; }     // closes the first section
+    if (!got[i].length) { (due ? dueNone : none).push(r); return; }
+    var above = blocks.length ? 0 : topH, head = '';
+    if (due) { head = pdfDueHead_(job, r, !dueStarted); above += pdfDueHeadH_(r, !dueStarted); dueStarted = true; }
+    blocks.push(head + pdfPageHtml_(job, r, got[i], above, !blocks.length));
   });
   if (none.length) blocks.push(pdfNoPhotoHtml_(job, none));
+  if (dueNone.length) blocks.push(pdfNoPhotoHtml_(job, dueNone, true));
+  if (run.next === null) blocks.push(pdfVendorSummary_(job));
   return '<!DOCTYPE html><html><head><meta charset="utf-8"><title>' + htmlEsc_(job.title) + '</title><style>' +
     'body{font-family:Arial,sans-serif;font-size:11px;line-height:15px;color:#0f172a;margin:0}td,th{font-size:11px;line-height:15px}' +
     '.title{font-size:17px;line-height:22px;font-weight:bold}.top{color:#475569;padding-bottom:6px}' +
     '.outlet{font-size:15px;line-height:21px;font-weight:bold}.no{font-size:12px;line-height:18px;font-weight:bold}' +
     '.amt{font-size:14px;line-height:18px;font-weight:bold}.hd{border-top:2px solid #0f172a}.sub{color:#334155}' +
     '.note{color:#b45309;padding-top:4px}.cap{font-weight:bold;padding-top:5px;padding-bottom:3px}' +
+    '.vendor{background:#f1f5f9;font-size:12px;line-height:18px;font-weight:bold;padding:3px 6px}' +
     '.list th{text-align:left;border-bottom:1px solid #0f172a}.list td{border-bottom:1px solid #cbd5e1;vertical-align:top}' +
     '</style></head><body>' +
     blocks.map(function (b, i) { return '<div' + (i ? ' style="page-break-before:always"' : '') + '>' + (i ? '' : top) + b + '</div>'; }).join('') +

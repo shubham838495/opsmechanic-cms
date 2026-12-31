@@ -66,6 +66,14 @@ const JPG = '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP/////////////////////////////////
   const all = { outletId: oid, from: days[0], to: T, vendor: '', type: 'all', status: 'all', q: '', group: 'date' };
   await page.evaluate((r) => OM.ui.pdfProgress.make('Month', [{ label: 'x', req: r }], {}), all);
   await page.waitForSelector('text=/All \\d+ parts are ready/');
+  // The mock's PDFs are not real ones: check the joiner with real PDFs of its own.
+  await page.waitForSelector('text=/Could not join|All parts in one PDF/', { timeout: 30000 });
+  const joined = await page.evaluate(async () => {
+    const make = async (n) => { const d = await PDFLib.PDFDocument.create(); for (let i = 0; i < n; i++) d.addPage(); return new File([await d.save()], 'x part ' + n + '.pdf'); };
+    const all = await OM.ui.pdfProgress.join([await make(2), await make(3)]);
+    return (await PDFLib.PDFDocument.load(all)).getPageCount();
+  });
+  assert.strictEqual(joined, 5);
   await page.screenshot({ path: shots + '/int-parts.png' });
   st = call('pdfDays', { outletId: oid, month: M }, token);
   assert(st.days.every((d) => d.state === 'made'), JSON.stringify(st.days));

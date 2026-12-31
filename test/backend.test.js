@@ -1093,12 +1093,13 @@ ok('PDF: outlet name instead of the company name, voucher + bill on one page, no
   const html = x.html(r), pg = pages(html);
   assert(!/ops ?mechanic|outlet cms/i.test(html + r.name), 'company name must not be there');
   assert.strictEqual(r.name, 'Usha Nagar (USN) ' + yesterday + ' to ' + today + '.pdf');
-  assert.strictEqual(pg.length, 3, 'two entries with photos + one table');
+  assert.strictEqual(pg.length, 4, 'two entries with photos + one table + vendor summary');
+  assert(/Vendor wise summary/.test(pg[3]) && !/ops ?mechanic/i.test(pg[3]));
   assert(pg[0].includes('<div class="title">Usha Nagar</div>') && pg[0].includes('3 entries · Total ₹250.00'));
   assert(pg[0].includes(a) && (pg[0].match(/<img /g) || []).length === 2 && />Voucher<\/div>/.test(pg[0]) && />Bill<\/div>/.test(pg[0]));
   assert(/Booklet no\. 5446/.test(pg[0]) && /Sanchi &amp; Co/.test(pg[0]) && /20 L milk &lt;b&gt;/.test(pg[0]) && /₹100\.00/.test(pg[0]));
   assert(pg[1].includes(b) && (pg[1].match(/<img /g) || []).length === 1 && pg[1].includes('<div class="outlet">Usha Nagar</div>'));
-  assert(pg[2].includes(c) && /No photo attached/.test(pg[2]) && !/<img /.test(pg[2]));
+  assert(pg[2].includes(c) && /Unpaid bills without a photo/.test(pg[2]) && !/<img /.test(pg[2]));
   assert(/<img width="\d+" height="\d+"/.test(pg[0]) && !/max-height|flex|grid/.test(html));
   assert.deepStrictEqual([r.photos, r.entries, r.skipped, r.failed, r.part, r.offset, r.nextOffset, r.totalEntries, r.from, r.to, r.cached],
     [3, 3, 0, 0, 1, 0, null, 3, today, today, false]);
@@ -1163,7 +1164,7 @@ ok('PDF parts: every entry exactly once, a day is kept in one part, old apps are
     } while (offset !== null && got.length < 20);
     assert.deepStrictEqual(seen.slice().sort(), all.slice().sort(), group);
     if (group === 'date') {
-      assert.deepStrictEqual(got.map((r) => [r.from, r.to]), [[d(4), d(3)], [d(2), today]]);
+      assert.deepStrictEqual(got.map((r) => [r.from, r.to]), [[d(4), d(3)], [d(4), today]]);
       assert.strictEqual(got[0].skipped, 8);
     }
     const again = x.good('photosPdf', { outletId: x.usn, from: d(4), to: today, group, offset: got[1].offset });
@@ -1186,15 +1187,39 @@ ok('PDF parts: also cut by size and by time, never without progress; only no-pho
   assert.deepStrictEqual([0, 1, 2].map((offset) => x.good('photosPdf', Object.assign({ offset }, q))).map((r) => [r.entries, r.nextOffset, r.photos]), [[1, 1, 2], [1, 2, 2], [1, null, 2]]);
   x.s.PDF_MAX_BYTES = limit;
   x.s.PDF_COLLECT_MS = -1;
-  x.bill(x.usn, today);       // DUE… sorts before VCH…, so the first part has no photo at all
+  x.bill(x.usn, today);
   const r = x.good('photosPdf', q);
-  assert.deepStrictEqual([r.entries, r.nextOffset, r.photos, r.skipped], [1, 1, 0, 6]);
+  assert.deepStrictEqual([r.entries, r.nextOffset, r.photos, r.skipped], [1, 1, 2, 4]);
   x.s.PDF_COLLECT_MS = 240000;
   x.s.PDF_MAX_ENTRIES = 1;
   const y = pdfServer();
   y.s.PDF_MAX_ENTRIES = 1;
   y.bill(y.usn, today); y.bill(y.usn, today);
   assert.strictEqual(y.good('photosPdf', { outletId: y.usn, from: today, to: today }).skipped, 1);
+});
+
+ok('PDF: unpaid bills in their own section, vendor then date wise with totals; vendor summary on the last page only', () => {
+  const x = pdfServer(), shot = { photos: { bill: pic(1200, 1600) } };
+  const b1 = x.bill(x.usn, today, Object.assign({ vendor: 'Beta', amount: 30 }, shot)), a1 = x.bill(x.usn, today, Object.assign({ vendor: 'Alpha', amount: 20 }, shot));
+  const b2 = x.bill(x.usn, yesterday, Object.assign({ vendor: 'beta ', amount: 10 }, shot)), c = x.bill(x.usn, today, { vendor: 'Gamma', amount: 7 });
+  const paid = x.bill(x.usn, today, Object.assign({ vendor: 'Beta', amount: 5 }, shot)), v = x.voucher(x.usn, today, { vendor: 'Zed' });
+  x.good('markDuePaid', { billId: paid, paidOn: today, mode: 'UPI' });
+  const q = { outletId: x.usn, from: yesterday, to: today };
+  const html = x.html(x.good('photosPdf', q)), pg = pages(html);
+  assert.deepStrictEqual(printed(html), [paid, v, a1, b2, b1, c]);
+  assert.strictEqual(pg.length, 7);
+  assert(/Unpaid bills, vendor wise — 4 bills · ₹67\.00/.test(pg[2]) && /Alpha · 1 unpaid bill · ₹20\.00/.test(pg[2]));
+  assert(/2 unpaid bills · ₹40\.00/.test(pg[3]) && !/vendor wise — /.test(pg[3]) && !/unpaid bill/.test(pg[0] + pg[1]));
+  assert(/Gamma · 1 unpaid bill/.test(pg[5]));
+  assert(/>Beta<\/td><td align="right" nowrap>3<\/td><td align="right" nowrap>₹5\.00<\/td><td align="right" nowrap>₹40\.00<\/td><td align="right" nowrap>₹45\.00/i.test(pg[6]), pg[6]);
+  assert(/>Total<\/th><th align="right" nowrap style="text-align:right">6<\/th><th align="right" nowrap style="text-align:right">₹105\.00<\/th><th align="right" nowrap style="text-align:right">₹67\.00<\/th><th align="right" nowrap style="text-align:right">₹172\.00/.test(pg[6]));
+  x.s.PDF_MAX_PHOTOS = 4;
+  const p1 = x.good('photosPdf', Object.assign({ group: 'vendor' }, q)), p2 = x.good('photosPdf', Object.assign({ group: 'vendor', offset: p1.nextOffset }, q));
+  assert(!/Vendor wise summary/.test(x.html(p1)) && /Vendor wise summary/.test(x.html(p2)) && p2.nextOffset === null);
+  assert.deepStrictEqual(printed(x.html(p1) + x.html(p2)), [paid, v, a1, b2, b1, c]);
+  assert.strictEqual(x.day(x.usn, today).state, 'made');
+  const off = x.good('cancelRecord', { kind: 'dueBill', id: c, reason: 'wrong' }) && x.html(x.good('photosPdf', Object.assign({ status: 'cancelled' }, q)));
+  assert(!/npaid/.test(off) && /Vendor wise summary/.test(off));
 });
 
 ok('PDF days: none → made → changed → made; partial with a filter; cancelled lists do not count', () => {
@@ -1320,7 +1345,7 @@ ok('PDF reuse: same list = same PDF; old look, renamed outlet or edited entry = 
   counters.forEach((c) => assert(Object.keys(props).some((k) => k + '=' + props[k] === c), c));
   assert.strictEqual(x.good('photosPdf', q).id, a.id);
   assert.strictEqual(x.good('photosPdf', q, x.usnStaff).id, a.id);
-  x.s.PDF_LAYOUT = 'v3';
+  x.s.PDF_LAYOUT = 'other';
   const b = x.good('photosPdf', q);
   assert(!b.cached && b.id !== a.id, 'other look');
   x.edit(v, { Description: 'corrected' });
