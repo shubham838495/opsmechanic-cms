@@ -15,7 +15,10 @@ function makeSheet(name) {
     name, rows,
     getName: () => name,
     getSheetId: () => id,
-    clear() { rows.length = 0; return sh; },
+    // Number formats per cell ("r,c" → format). Like Sheets, a number written into a plain-text ('@')
+    // cell is kept as text.
+    formats: {},
+    clear() { rows.length = 0; sh.formats = {}; return sh; },
     setColumnWidth() { return sh; },
     setColumnWidths() { return sh; },
     getLastRow: () => rows.length,
@@ -40,7 +43,10 @@ function makeSheet(name) {
         setValues(vals) {
           for (let i = 0; i < nr; i++) {
             while (rows.length < r + i) rows.push([]);
-            for (let j = 0; j < nc; j++) rows[r - 1 + i][c - 1 + j] = vals[i][j];
+            for (let j = 0; j < nc; j++) {
+              const v = vals[i][j];
+              rows[r - 1 + i][c - 1 + j] = typeof v === 'number' && sh.formats[(r + i) + ',' + (c + j)] === '@' ? String(v) : v;
+            }
           }
           return rng;
         },
@@ -49,7 +55,10 @@ function makeSheet(name) {
         setFontColor() { return rng; },
         setBackground() { return rng; },
         setWrap() { return rng; },
-        setNumberFormat() { return rng; }
+        setNumberFormat(f) {
+          for (let i = 0; i < nr; i++) for (let j = 0; j < nc; j++) sh.formats[(r + i) + ',' + (c + j)] = f;
+          return rng;
+        }
       };
       return rng;
     }
